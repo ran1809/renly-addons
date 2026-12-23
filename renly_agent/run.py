@@ -380,7 +380,8 @@ def run_steps(c, steps):
 # Report recipes. Calibrated remotely; adjust with the "steps" job first.
 RECIPES = {
     "dashboard": [{"home": 1}, {"menu": "חדר מצב"}, {"wait": 3}, {"text": "dashboard"}],
-    "stock": [{"home": 1}, {"menu": "מלאי"}, {"tab": "יתרת מלאי פריטים"}, {"controls": 1}],
+    "stock": [{"home": 1}, {"menu": "מלאי"}, {"tab": "יתרת מלאי פריטים"},
+              {"click": "הצג דו\"ח"}, {"pdf": "stock"}],
     "sales": [{"home": 1}, {"menu": "דוחות מכירות"}, {"tab": "מפורט"},
               {"select": "דוח מכירות מפורט לפי", "option": "מסמך"}, {"range": []},
               {"click": "הצג דו\"ח"}, {"pdf": "sales"}],
