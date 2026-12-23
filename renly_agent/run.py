@@ -381,7 +381,9 @@ def run_steps(c, steps):
 RECIPES = {
     "dashboard": [{"home": 1}, {"menu": "חדר מצב"}, {"wait": 3}, {"text": "dashboard"}],
     "stock": [{"home": 1}, {"menu": "מלאי"}, {"tab": "יתרת מלאי פריטים"}, {"controls": 1}],
-    "sales": [{"home": 1}, {"menu": "דוחות מכירות"}, {"tab": "מפורט"}, {"controls": 1}],
+    "sales": [{"home": 1}, {"menu": "דוחות מכירות"}, {"tab": "מפורט"},
+              {"select": "דוח מכירות מפורט לפי", "option": "מסמך"}, {"range": []},
+              {"click": "הצג דו\"ח"}, {"pdf": "sales"}],
 }
 SCHEDULED = {"morning": ["dashboard", "stock", "sales"],
              "midday": ["dashboard", "sales"],
