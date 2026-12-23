@@ -215,20 +215,34 @@ class CashOnTab:
         time.sleep(0.8)
 
     def set_range(self, start, end):
-        """antd RangePicker with placeholders התחלה / סיום."""
+        """antd v3 RangePicker: open it, type into the panel's two inputs."""
         p = self.page
-        for ph, val in (("התחלה", start), ("סיום", end)):
-            inp = p.locator(f"input[placeholder='{ph}']").first
-            inp.click()
-            time.sleep(0.4)
-            inp.press("Control+a")
-            inp.press("Backspace")
-            inp.type(val, delay=40)
-            inp.press("Enter")
-            time.sleep(0.8)
-        vals = p.evaluate("() => [...document.querySelectorAll(\"input[placeholder='התחלה'],input[placeholder='סיום']\")].map(e => e.value)")
+        p.locator("input[placeholder='התחלה']").first.click()
+        time.sleep(1)
+        panel_inputs = p.locator(".ant-calendar-range .ant-calendar-input")
+        n = panel_inputs.count()
+        log(f"calendar panel inputs: {n}")
+        if n >= 2:
+            for i, val in ((0, start), (1, end)):
+                el = panel_inputs.nth(i)
+                el.click()
+                el.press("Control+a")
+                el.type(val, delay=40)
+                time.sleep(0.6)
+            ok = p.locator(".ant-calendar-ok-btn")
+            if ok.count():
+                ok.first.click()
+            else:
+                p.keyboard.press("Enter")
+        else:  # fall back: click today twice
+            t = p.locator(".ant-calendar-today .ant-calendar-date")
+            if t.count():
+                t.first.click(); time.sleep(0.4); t.first.click()
+        time.sleep(1)
+        vals = p.evaluate("() => [...document.querySelectorAll(\"input[placeholder='התחלה'],input[placeholder='סיום'],.ant-calendar-range-picker-input\")].map(e => e.value)")
         log(f"date range now {vals}")
-        p.keyboard.press("Escape")
+        if p.locator(".ant-calendar-picker-container").count():
+            p.keyboard.press("Escape")
         time.sleep(0.5)
 
     def select(self, label, option):
