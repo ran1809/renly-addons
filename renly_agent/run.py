@@ -318,6 +318,40 @@ def fix_rtl(text):
     return "\n".join(out)
 
 
+DIR_MARKS = re.compile("[\u200e\u200f\u202a-\u202e]")
+NUM_START = re.compile(r"^\s*(-?[\d,]+\.\d\d)\s")
+
+
+def parse_rows(text):
+    """Turn a pdftotext -layout report into rows. A row is a blank-line separated block
+    with one line that starts with a number; long names wrap onto the lines around it."""
+    rows = []
+    for block in re.split(r"\n\s*\n", DIR_MARKS.sub("", text)):
+        lines = [l for l in block.splitlines() if l.strip()]
+        main = [l for l in lines if NUM_START.match(l)]
+        if len(main) != 1:
+            continue
+        m = main[0]
+        parts = m.split()
+        extra = " ".join(l.strip() for l in lines if l is not m)
+        rows.append({"num": parts[0], "line": " ".join(parts), "extra": extra})
+    return rows
+
+
+def stock_rows(text):
+    out = []
+    for r in parse_rows(text):
+        toks = r["line"].split()
+        if len(toks) < 4 or "סה" in r["line"]:
+            continue
+        qty = toks[0]
+        code, barcode = toks[-1], toks[-2]
+        middle = " ".join(toks[1:-2])
+        out.append({"qty": float(qty.replace(",", "")), "barcode": barcode, "code": code,
+                    "text": (middle + " " + r["extra"]).strip()})
+    return out
+
+
 # ---------------------------------------------------------------- steps
 def run_steps(c, steps):
     """Run a list of steps. Each step is a dict with one action key."""
@@ -367,7 +401,11 @@ def run_steps(c, steps):
         elif "home" in st:
             c.home()
         elif "pdf" in st:
-            results.append({"pdf": st.get("pdf"), "text": c.pdf_text()})
+            txt = c.pdf_text()
+            item = {"pdf": st.get("pdf"), "text": txt}
+            if st.get("pdf") == "stock":
+                item["rows"] = stock_rows(txt)
+            results.append(item)
         elif "text" in st:
             results.append({"text_of": st.get("text"), "text": c.page_text()})
         elif "controls" in st:
