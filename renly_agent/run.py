@@ -484,7 +484,7 @@ def main():
     log("Renly Agent started")
     status("idle")
     threading.Thread(target=stdin_loop, daemon=True).start()
-    threading.Thread(target=schedule_loop, daemon=True).start()
+    # schedule is driven by the cloud scheduled tasks (stdin jobs); no internal timer
     while True:
         job = jobs.get()
         try:

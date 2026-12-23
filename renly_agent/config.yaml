@@ -1,5 +1,5 @@
 name: Renly Agent
-version: "0.2.7"
+version: "0.2.8"
 slug: renly_agent
 description: קורא דוחות מ-CashOnTab (קריאה בלבד) ומעביר אותם לסוכן של רנלי דרך Home Assistant
 url: https://github.com/ran1809/renly-addons
