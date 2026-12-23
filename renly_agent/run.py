@@ -214,36 +214,31 @@ class CashOnTab:
         inp.press("Enter")
         time.sleep(0.8)
 
-    def set_range(self, start, end):
-        """antd v3 RangePicker: open it, type into the panel's two inputs."""
+    def pick_date(self, placeholder, day):
+        """antd v3 DatePicker: open it and click the day cell (title 'December 23, 2026')."""
         p = self.page
-        p.locator("input[placeholder='התחלה']").first.click()
+        p.locator(f"input.ant-calendar-picker-input[placeholder='{placeholder}']").first.click()
         time.sleep(1)
-        panel_inputs = p.locator(".ant-calendar-range .ant-calendar-input")
-        n = panel_inputs.count()
-        log(f"calendar panel inputs: {n}")
-        if n >= 2:
-            for i, val in ((0, start), (1, end)):
-                el = panel_inputs.nth(i)
-                el.click()
-                el.press("Control+a")
-                el.type(val, delay=40)
-                time.sleep(0.6)
-            ok = p.locator(".ant-calendar-ok-btn")
-            if ok.count():
-                ok.first.click()
-            else:
-                p.keyboard.press("Enter")
-        else:  # fall back: click today twice
-            t = p.locator(".ant-calendar-today .ant-calendar-date")
-            if t.count():
-                t.first.click(); time.sleep(0.4); t.first.click()
-        time.sleep(1)
-        vals = p.evaluate("() => [...document.querySelectorAll(\"input[placeholder='התחלה'],input[placeholder='סיום'],.ant-calendar-range-picker-input\")].map(e => e.value)")
+        box = p.locator(".ant-calendar-picker-container:visible").last
+        title = f"{day:%B} {day.day}, {day.year}"
+        for _ in range(24):
+            cell = box.locator(f"td[title='{title}'] .ant-calendar-date")
+            if cell.count():
+                cell.first.click()
+                time.sleep(0.8)
+                return
+            first = box.locator("td.ant-calendar-cell").first.get_attribute("title") or ""
+            shown = dt.datetime.strptime(first, "%B %d, %Y").date() if first else day
+            btn = ".ant-calendar-prev-month-btn" if day < shown else ".ant-calendar-next-month-btn"
+            box.locator(btn).first.click()
+            time.sleep(0.5)
+        raise RuntimeError(f"could not pick date {day}")
+
+    def set_range(self, start, end):
+        self.pick_date("התחלה", start)
+        self.pick_date("סיום", end)
+        vals = self.page.evaluate("() => [...document.querySelectorAll('input.ant-calendar-picker-input')].map(e => e.value)")
         log(f"date range now {vals}")
-        if p.locator(".ant-calendar-picker-container").count():
-            p.keyboard.press("Escape")
-        time.sleep(0.5)
 
     def select(self, label, option):
         """antd select: open the select near a label, pick an option by text."""
@@ -358,8 +353,10 @@ def run_steps(c, steps):
             results.append({"values_of": st["value"], "values": c.page.evaluate(
                 "(sel) => [...document.querySelectorAll(sel)].map(e => e.value)", st["value"])})
         elif "range" in st:
-            d = st.get("range") or []
-            today = now().strftime(st.get("fmt", "%d/%m/%Y"))
+            d = [dt.date.fromisoformat(x) for x in (st.get("range") or [])]
+            today = now().date()
+            if st.get("days_back"):
+                today = today - dt.timedelta(days=int(st["days_back"]))
             c.set_range(d[0] if d else today, d[1] if len(d) > 1 else (d[0] if d else today))
         elif "date" in st:
             c.set_date(st["date"], st.get("value") or now().strftime("%d/%m/%Y"))
