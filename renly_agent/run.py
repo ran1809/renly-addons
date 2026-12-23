@@ -422,10 +422,16 @@ def do_job(job):
                 out = {}
                 for r in SCHEDULED[name]:
                     try:
-                        out[r] = run_steps(c, RECIPES[r])
+                        steps = [dict(st) for st in RECIPES[r]]
+                        if job.get("days_back"):
+                            for st in steps:
+                                if "range" in st:
+                                    st["days_back"] = job["days_back"]
+                        out[r] = run_steps(c, steps)
                     except Exception as e:  # keep going with the other reports
                         out[r] = {"error": str(e)}
-                publish(name, now().date().isoformat(), {"reports": out})
+                day = now().date() - dt.timedelta(days=int(job.get("days_back") or 0))
+                publish(job.get("sensor", name), day.isoformat(), {"reports": out, "report_date": day.isoformat()})
             else:
                 raise RuntimeError(f"unknown job {name}")
             status("idle", name)
