@@ -54,6 +54,46 @@ def options():
         return json.load(f)
 
 
+MIN_FREE_TO_START_MB = 1200   # do not start a job below this
+MIN_FREE_RUNNING_MB = 600     # kill the browser below this
+JOB_TIMEOUT_S = 300           # hard limit per job
+MAX_PDF_MB = 8
+
+
+def mem_available_mb():
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+    except Exception:
+        pass
+    return 99999
+
+
+class Guard(threading.Thread):
+    """Kills the browser if memory gets low or the job runs too long."""
+    def __init__(self, killer):
+        super().__init__(daemon=True)
+        self.killer, self.stop, self.reason = killer, threading.Event(), None
+        self.start_t = time.time()
+
+    def run(self):
+        while not self.stop.wait(2):
+            free = mem_available_mb()
+            if free < MIN_FREE_RUNNING_MB:
+                self.reason = f"low memory ({free} MB free)"
+            elif time.time() - self.start_t > JOB_TIMEOUT_S:
+                self.reason = "job timeout"
+            if self.reason:
+                log(f"guard: stopping browser: {self.reason}")
+                try:
+                    self.killer()
+                except Exception:
+                    pass
+                return
+
+
 # ---------------------------------------------------------------- publishing
 def publish(name, state, attrs):
     """Write a sensor into Home Assistant: sensor.renly_<name>."""
@@ -79,7 +119,10 @@ class CashOnTab:
     def __init__(self, pw, opts):
         self.opts = opts
         self.base = opts["cashontab_url"].rstrip("/")
-        self.browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+        self.browser = pw.chromium.launch(headless=True, args=[
+            "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
+            "--disable-extensions", "--renderer-process-limit=1",
+            "--js-flags=--max-old-space-size=384"])
         kwargs = {"locale": "he-IL", "timezone_id": "Asia/Jerusalem",
                   "viewport": {"width": 1400, "height": 900},
                   "accept_downloads": True}
@@ -160,6 +203,17 @@ class CashOnTab:
         loc.first.fill(value)
         time.sleep(0.5)
 
+    def set_date(self, label, value):
+        """antd date picker: open the field under a label, type the date, Enter."""
+        p = self.page
+        item = p.locator(".ant-form-item", has_text=label).first
+        inp = item.locator("input").first
+        inp.click()
+        inp.press("Control+a")
+        inp.type(value)
+        inp.press("Enter")
+        time.sleep(0.8)
+
     def select(self, label, option):
         """antd select: open the select near a label, pick an option by text."""
         p = self.page
@@ -202,13 +256,19 @@ class CashOnTab:
             time.sleep(1)
         if not src:
             raise RuntimeError("report PDF did not appear")
-        b64 = p.evaluate("""async (src) => {
-            const r = await fetch(src); const b = await r.arrayBuffer();
-            let s=''; const u=new Uint8Array(b);
-            for (let i=0;i<u.length;i+=0x8000) s+=String.fromCharCode.apply(null,u.subarray(i,i+0x8000));
-            return btoa(s); }""", src)
+        size = p.evaluate("""async (src) => { const r = await fetch(src);
+            window.__renlyPdf = new Uint8Array(await r.arrayBuffer()); return window.__renlyPdf.length; }""", src)
+        if size > MAX_PDF_MB * 1024 * 1024:
+            raise RuntimeError(f"report PDF too large ({size // 1024} KB), narrow the dates")
+        chunks, step = [], 512 * 1024
+        for off in range(0, size, step):
+            chunks.append(base64.b64decode(p.evaluate("""([o, n]) => {
+                const u = window.__renlyPdf.subarray(o, o + n); let s = '';
+                for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000));
+                return btoa(s); }""", [off, step])))
+        p.evaluate("() => { window.__renlyPdf = null; }")
         import pdfplumber
-        data = base64.b64decode(b64)
+        data = b"".join(chunks)
         with pdfplumber.open(io.BytesIO(data)) as pdf:
             text = "\n".join((pg.extract_text() or "") for pg in pdf.pages)
         return fix_rtl(text)[:MAX_TEXT]
@@ -228,6 +288,7 @@ def run_steps(c, steps):
     """Run a list of steps. Each step is a dict with one action key."""
     results = []
     for st in steps:
+        log(f"step {json.dumps(st, ensure_ascii=False)}")
         if "menu" in st:
             c.menu(st["menu"])
         elif "tab" in st:
@@ -238,6 +299,8 @@ def run_steps(c, steps):
             c.click_css(st["css"])
         elif "fill" in st:
             c.fill(st["fill"], st["value"])
+        elif "date" in st:
+            c.set_date(st["date"], st.get("value") or now().strftime("%d/%m/%Y"))
         elif "select" in st:
             c.select(st["select"], st["option"])
         elif "wait" in st:
@@ -274,8 +337,14 @@ def do_job(job):
     if not opts.get("cashontab_user") or not opts.get("cashontab_password"):
         status("missing credentials in add-on options", name)
         return
+    free = mem_available_mb()
+    if free < MIN_FREE_TO_START_MB:
+        status(f"skipped: low memory ({free} MB free)", name)
+        return
     with sync_playwright() as pw:
         c = CashOnTab(pw, opts)
+        guard = Guard(c.browser.close)
+        guard.start()
         try:
             c.login()
             if name == "explore":
@@ -307,7 +376,13 @@ def do_job(job):
             except Exception:
                 pass
         finally:
-            c.close()
+            guard.stop.set()
+            if guard.reason:
+                status(f"stopped: {guard.reason}", name)
+            try:
+                c.close()
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------- loops
