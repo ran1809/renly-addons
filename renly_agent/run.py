@@ -214,6 +214,23 @@ class CashOnTab:
         inp.press("Enter")
         time.sleep(0.8)
 
+    def set_range(self, start, end):
+        """antd RangePicker with placeholders התחלה / סיום."""
+        p = self.page
+        for ph, val in (("התחלה", start), ("סיום", end)):
+            inp = p.locator(f"input[placeholder='{ph}']").first
+            inp.click()
+            time.sleep(0.4)
+            inp.press("Control+a")
+            inp.press("Backspace")
+            inp.type(val, delay=40)
+            inp.press("Enter")
+            time.sleep(0.8)
+        vals = p.evaluate("() => [...document.querySelectorAll(\"input[placeholder='התחלה'],input[placeholder='סיום']\")].map(e => e.value)")
+        log(f"date range now {vals}")
+        p.keyboard.press("Escape")
+        time.sleep(0.5)
+
     def select(self, label, option):
         """antd select: open the select near a label, pick an option by text."""
         p = self.page
@@ -308,6 +325,10 @@ def run_steps(c, steps):
             c.click_css(st["css"])
         elif "fill" in st:
             c.fill(st["fill"], st["value"])
+        elif "range" in st:
+            d = st.get("range") or []
+            today = now().strftime(st.get("fmt", "%d/%m/%Y"))
+            c.set_range(d[0] if d else today, d[1] if len(d) > 1 else (d[0] if d else today))
         elif "date" in st:
             c.set_date(st["date"], st.get("value") or now().strftime("%d/%m/%Y"))
         elif "select" in st:
