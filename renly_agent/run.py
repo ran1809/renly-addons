@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 import traceback
+from zoneinfo import ZoneInfo
 
 import requests
 from playwright.sync_api import sync_playwright
@@ -37,10 +38,15 @@ BLOCKED_WORDS = ["מחק", "שמור", "אישור", "אשר", "עדכן", "בי
                  "שלח", "צור", "יצירת", "הוסף", "ערוך", "delete", "save", "submit"]
 
 jobs = queue.Queue()
+TZ = ZoneInfo("Asia/Jerusalem")
+
+
+def now():
+    return dt.datetime.now(TZ)
 
 
 def log(msg):
-    print(f"[{dt.datetime.now():%Y-%m-%d %H:%M:%S}] {msg}", flush=True)
+    print(f"[{now():%Y-%m-%d %H:%M:%S}] {msg}", flush=True)
 
 
 def options():
@@ -56,7 +62,7 @@ def publish(name, state, attrs):
         return
     attrs = dict(attrs)
     attrs["friendly_name"] = f"Renly {name}"
-    attrs["updated"] = dt.datetime.now().isoformat(timespec="seconds")
+    attrs["updated"] = now().isoformat(timespec="seconds")
     r = requests.post(f"{HA_API}/states/sensor.renly_{name}",
                       headers={"Authorization": f"Bearer {TOKEN}"},
                       json={"state": str(state)[:250], "attributes": attrs},
@@ -288,7 +294,7 @@ def do_job(job):
                         out[r] = run_steps(c, RECIPES[r])
                     except Exception as e:  # keep going with the other reports
                         out[r] = {"error": str(e)}
-                publish(name, dt.date.today().isoformat(), {"reports": out})
+                publish(name, now().date().isoformat(), {"reports": out})
             else:
                 raise RuntimeError(f"unknown job {name}")
             status("idle", name)
@@ -324,12 +330,12 @@ def schedule_loop():
     while True:
         try:
             opts = options()
-            now = dt.datetime.now()
-            if now.weekday() != 5:  # Saturday (Mon=0 .. Sun=6) has no reports
+            n = now()
+            if n.weekday() != 5:  # Saturday (Mon=0 .. Sun=6) has no reports
                 for key in ("morning", "midday", "evening"):
                     hhmm = opts.get(f"{key}_time", "")
-                    tag = f"{now.date()}-{key}"
-                    if hhmm and now.strftime("%H:%M") == hhmm and tag not in done:
+                    tag = f"{n.date()}-{key}"
+                    if hhmm and n.strftime("%H:%M") == hhmm and tag not in done:
                         done.add(tag)
                         jobs.put({"job": key})
         except Exception:
