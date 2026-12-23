@@ -339,6 +339,24 @@ def run_steps(c, steps):
             c.click_css(st["css"])
         elif "fill" in st:
             c.fill(st["fill"], st["value"])
+        elif "html" in st:
+            results.append({"html_of": st["html"], "html": c.page.evaluate(
+                "(sel) => [...document.querySelectorAll(sel)].slice(0, 5).map(e => e.outerHTML.slice(0, 6000))", st["html"])})
+        elif "type" in st:
+            el = c.page.locator(st["type"]).nth(st.get("nth", 0))
+            el.click()
+            if st.get("clear", True):
+                el.press("Control+a")
+                el.press("Backspace")
+            el.type(st.get("text", ""), delay=40)
+            if st.get("enter"):
+                el.press("Enter")
+            time.sleep(0.8)
+        elif "clickcss" in st:
+            c.click_css(st["clickcss"])
+        elif "value" in st and "fill" not in st:
+            results.append({"values_of": st["value"], "values": c.page.evaluate(
+                "(sel) => [...document.querySelectorAll(sel)].map(e => e.value)", st["value"])})
         elif "range" in st:
             d = st.get("range") or []
             today = now().strftime(st.get("fmt", "%d/%m/%Y"))
