@@ -306,7 +306,7 @@ class CashOnTab:
                              capture_output=True, timeout=90, preexec_fn=limit)
         text = out.stdout.decode("utf-8", "replace")
         log(f"report text {len(text)} chars")
-        return text[:MAX_TEXT]
+        return text
 
 
 def fix_rtl(text):
@@ -402,11 +402,21 @@ def run_steps(c, steps):
             c.home()
         elif "pdf" in st:
             txt = c.pdf_text()
-            item = {"pdf": st.get("pdf"), "text": txt}
+            item = {"pdf": st.get("pdf")}
+            limit_text = MAX_TEXT
             if st.get("pdf") == "stock":
                 item["rows"] = stock_rows(txt)
             elif st.get("pdf") == "sales":
-                item["rows"] = sales_rows(txt)
+                rows = sales_rows(txt)
+                if st.get("codes"):
+                    rows = [r for r in rows if r.get("code") in st["codes"]]
+                item["rows"] = rows
+                limit_text = 20000  # rows hold the full data
+            item["text"] = txt[:limit_text]
+            if len(txt) > limit_text:
+                item["truncated"] = True
+                item["tail"] = txt[-5000:]
+            item["chars"] = len(txt)
             results.append(item)
         elif "text" in st:
             results.append({"text_of": st.get("text"), "text": c.page_text()})
