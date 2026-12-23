@@ -1,0 +1,29 @@
+name: Renly Agent
+version: "0.1.0"
+slug: renly_agent
+description: קורא דוחות מ-CashOnTab (קריאה בלבד) ומעביר אותם לסוכן של רנלי דרך Home Assistant
+url: https://github.com/ran1809/renly-addons
+arch:
+  - amd64
+init: false
+startup: application
+boot: auto
+stdin: true
+homeassistant_api: true
+timezone: Asia/Jerusalem
+options:
+  cashontab_url: "https://cashontab2.co.il"
+  cashontab_company: "307b"
+  cashontab_user: ""
+  cashontab_password: ""
+  morning_time: "08:30"
+  evening_time: "20:00"
+  midday_time: "17:30"
+schema:
+  cashontab_url: url
+  cashontab_company: str
+  cashontab_user: str
+  cashontab_password: password
+  morning_time: match(^\d\d:\d\d$)
+  evening_time: match(^\d\d:\d\d$)
+  midday_time: match(^\d\d:\d\d$)

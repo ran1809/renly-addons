@@ -1,0 +1,8 @@
+FROM mcr.microsoft.com/playwright/python:v1.49.1-jammy
+
+ENV PYTHONUNBUFFERED=1 TZ=Asia/Jerusalem
+RUN pip install --no-cache-dir pdfplumber==0.11.4 requests==2.32.3 \
+ && ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
+
+COPY run.py /run.py
+CMD ["python3", "/run.py"]

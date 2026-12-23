@@ -1,0 +1,354 @@
+"""Renly Agent - Home Assistant add-on.
+
+Reads reports from CashOnTab (read-only) and publishes them to Home Assistant
+sensors, where the Renly Claude agent picks them up through the HA connector.
+
+The CashOnTab password lives only in this add-on's options (/data/options.json).
+It is never published, logged or sent anywhere except the CashOnTab login form.
+
+Jobs arrive two ways:
+  * on a schedule (morning / midday / evening, Sun-Fri)
+  * on demand through stdin, e.g. the HA service
+      hassio.addon_stdin  {"addon": "<slug>", "input": {"job": "explore"}}
+"""
+import base64
+import datetime as dt
+import io
+import json
+import os
+import queue
+import re
+import sys
+import threading
+import time
+import traceback
+
+import requests
+from playwright.sync_api import sync_playwright
+
+OPTIONS_FILE = "/data/options.json"
+STATE_FILE = "/data/browser_state.json"
+HA_API = "http://supervisor/core/api"
+TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
+MAX_TEXT = 60000
+
+# Clicks on anything whose label contains one of these are refused (read-only).
+BLOCKED_WORDS = ["מחק", "שמור", "אישור", "אשר", "עדכן", "ביטול מסמך", "הפק מסמך",
+                 "שלח", "צור", "יצירת", "הוסף", "ערוך", "delete", "save", "submit"]
+
+jobs = queue.Queue()
+
+
+def log(msg):
+    print(f"[{dt.datetime.now():%Y-%m-%d %H:%M:%S}] {msg}", flush=True)
+
+
+def options():
+    with open(OPTIONS_FILE, encoding="utf-8") as f:
+        return json.load(f)
+
+
+# ---------------------------------------------------------------- publishing
+def publish(name, state, attrs):
+    """Write a sensor into Home Assistant: sensor.renly_<name>."""
+    if not TOKEN:
+        log("no SUPERVISOR_TOKEN, cannot publish")
+        return
+    attrs = dict(attrs)
+    attrs["friendly_name"] = f"Renly {name}"
+    attrs["updated"] = dt.datetime.now().isoformat(timespec="seconds")
+    r = requests.post(f"{HA_API}/states/sensor.renly_{name}",
+                      headers={"Authorization": f"Bearer {TOKEN}"},
+                      json={"state": str(state)[:250], "attributes": attrs},
+                      timeout=30)
+    log(f"published sensor.renly_{name}: {r.status_code}")
+
+
+def status(text, job=None):
+    publish("agent_status", text, {"job": job or ""})
+
+
+# ---------------------------------------------------------------- browser
+class CashOnTab:
+    def __init__(self, pw, opts):
+        self.opts = opts
+        self.base = opts["cashontab_url"].rstrip("/")
+        self.browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+        kwargs = {"locale": "he-IL", "timezone_id": "Asia/Jerusalem",
+                  "viewport": {"width": 1400, "height": 900},
+                  "accept_downloads": True}
+        if os.path.exists(STATE_FILE):
+            kwargs["storage_state"] = STATE_FILE
+        self.ctx = self.browser.new_context(**kwargs)
+        self.page = self.ctx.new_page()
+        self.page.set_default_timeout(30000)
+
+    def close(self):
+        try:
+            self.ctx.storage_state(path=STATE_FILE)
+        except Exception:
+            pass
+        self.browser.close()
+
+    # -- login -------------------------------------------------------------
+    def logged_in(self):
+        return self.page.locator("ul.ant-menu-root").count() > 0
+
+    def login(self):
+        p = self.page
+        p.goto(self.base, wait_until="networkidle")
+        time.sleep(2)
+        if self.logged_in():
+            log("session still valid")
+            return
+        log("logging in")
+        p.get_by_placeholder("קוד חברה").fill(self.opts["cashontab_company"])
+        p.get_by_placeholder("שם משתמש").fill(self.opts["cashontab_user"])
+        p.get_by_placeholder("סיסמה").fill(self.opts["cashontab_password"])
+        p.get_by_role("button", name="התחבר").click()
+        p.wait_for_selector("ul.ant-menu-root", timeout=45000)
+        time.sleep(2)
+        self.ctx.storage_state(path=STATE_FILE)
+        log("logged in")
+
+    def home(self):
+        self.page.goto(self.base, wait_until="networkidle")
+        time.sleep(2)
+        if not self.logged_in():
+            self.login()
+
+    # -- navigation --------------------------------------------------------
+    @staticmethod
+    def check_safe(label):
+        low = label.lower()
+        for w in BLOCKED_WORDS:
+            if w in low:
+                raise RuntimeError(f"blocked click (read-only): {label}")
+
+    def menu(self, text):
+        self.check_safe(text)
+        self.page.locator("ul.ant-menu-root li", has_text=text).first.click()
+        time.sleep(2)
+
+    def tab(self, text):
+        self.check_safe(text)
+        self.page.locator(".ant-menu-horizontal .ant-menu-item", has_text=text).first.click()
+        time.sleep(2)
+
+    def click(self, text, exact=False):
+        self.check_safe(text)
+        self.page.get_by_text(text, exact=exact).first.click()
+        time.sleep(1.5)
+
+    def click_css(self, css):
+        el = self.page.locator(css).first
+        self.check_safe(el.inner_text(timeout=5000) or "")
+        el.click()
+        time.sleep(1.5)
+
+    def fill(self, label, value):
+        p = self.page
+        loc = p.get_by_placeholder(label)
+        if loc.count() == 0:
+            loc = p.get_by_label(label)
+        loc.first.fill(value)
+        time.sleep(0.5)
+
+    def select(self, label, option):
+        """antd select: open the select near a label, pick an option by text."""
+        p = self.page
+        item = p.locator(".ant-form-item", has_text=label).first
+        item.locator(".ant-select").first.click()
+        time.sleep(0.8)
+        p.locator(".ant-select-dropdown:visible li", has_text=option).first.click()
+        time.sleep(0.8)
+
+    # -- extraction --------------------------------------------------------
+    def page_text(self):
+        return self.page.locator("body").inner_text()[:MAX_TEXT]
+
+    def controls(self):
+        """Visible buttons, menu items, tabs and inputs - for calibration."""
+        js = """() => {
+          const vis = e => e.offsetParent !== null;
+          const t = e => (e.innerText || e.value || e.placeholder || e.getAttribute('aria-label') || '').trim().slice(0,60);
+          const pick = sel => [...document.querySelectorAll(sel)].filter(vis).map(t).filter(Boolean);
+          return {
+            menu: pick('ul.ant-menu-root > li'),
+            tabs: pick('.ant-menu-horizontal .ant-menu-item, .ant-tabs-tab'),
+            buttons: pick('button, .ant-btn'),
+            inputs: [...document.querySelectorAll('input')].filter(vis).map(e => (e.placeholder || e.name || e.type)),
+            labels: pick('.ant-form-item-label label'),
+            iframes: [...document.querySelectorAll('iframe')].map(f => (f.src||'').slice(0,40)),
+          };
+        }"""
+        return self.page.evaluate(js)
+
+    def pdf_text(self, wait=40):
+        """Fetch the blob PDF shown in the report iframe and return its text."""
+        p = self.page
+        deadline = time.time() + wait
+        src = None
+        while time.time() < deadline:
+            src = p.evaluate("() => { const f=[...document.querySelectorAll('iframe')].find(f=>f.src && f.src.startsWith('blob:')); return f ? f.src : null; }")
+            if src:
+                break
+            time.sleep(1)
+        if not src:
+            raise RuntimeError("report PDF did not appear")
+        b64 = p.evaluate("""async (src) => {
+            const r = await fetch(src); const b = await r.arrayBuffer();
+            let s=''; const u=new Uint8Array(b);
+            for (let i=0;i<u.length;i+=0x8000) s+=String.fromCharCode.apply(null,u.subarray(i,i+0x8000));
+            return btoa(s); }""", src)
+        import pdfplumber
+        data = base64.b64decode(b64)
+        with pdfplumber.open(io.BytesIO(data)) as pdf:
+            text = "\n".join((pg.extract_text() or "") for pg in pdf.pages)
+        return fix_rtl(text)[:MAX_TEXT]
+
+
+def fix_rtl(text):
+    """pdfplumber returns Hebrew runs in visual order; reverse Hebrew runs per line."""
+    heb = re.compile(r"[\u0590-\u05FF][\u0590-\u05FF\s\"'\-]*[\u0590-\u05FF]|[\u0590-\u05FF]")
+    out = []
+    for line in text.splitlines():
+        out.append(heb.sub(lambda m: m.group(0)[::-1], line))
+    return "\n".join(out)
+
+
+# ---------------------------------------------------------------- steps
+def run_steps(c, steps):
+    """Run a list of steps. Each step is a dict with one action key."""
+    results = []
+    for st in steps:
+        if "menu" in st:
+            c.menu(st["menu"])
+        elif "tab" in st:
+            c.tab(st["tab"])
+        elif "click" in st:
+            c.click(st["click"], st.get("exact", False))
+        elif "css" in st:
+            c.click_css(st["css"])
+        elif "fill" in st:
+            c.fill(st["fill"], st["value"])
+        elif "select" in st:
+            c.select(st["select"], st["option"])
+        elif "wait" in st:
+            time.sleep(float(st["wait"]))
+        elif "home" in st:
+            c.home()
+        elif "pdf" in st:
+            results.append({"pdf": st.get("pdf"), "text": c.pdf_text()})
+        elif "text" in st:
+            results.append({"text_of": st.get("text"), "text": c.page_text()})
+        elif "controls" in st:
+            results.append({"controls": c.controls()})
+        else:
+            raise RuntimeError(f"unknown step {st}")
+    return results
+
+
+# Report recipes. Calibrated remotely; adjust with the "steps" job first.
+RECIPES = {
+    "dashboard": [{"home": 1}, {"menu": "חדר מצב"}, {"wait": 3}, {"text": "dashboard"}],
+    "stock": [{"home": 1}, {"menu": "מלאי"}, {"tab": "יתרת מלאי פריטים"}, {"controls": 1}],
+    "sales": [{"home": 1}, {"menu": "דוחות מכירות"}, {"tab": "מפורט"}, {"controls": 1}],
+}
+SCHEDULED = {"morning": ["dashboard", "stock", "sales"],
+             "midday": ["dashboard", "sales"],
+             "evening": ["dashboard", "sales", "stock"]}
+
+
+def do_job(job):
+    name = job.get("job", "explore")
+    log(f"job {name}")
+    status("running", name)
+    opts = options()
+    if not opts.get("cashontab_user") or not opts.get("cashontab_password"):
+        status("missing credentials in add-on options", name)
+        return
+    with sync_playwright() as pw:
+        c = CashOnTab(pw, opts)
+        try:
+            c.login()
+            if name == "explore":
+                res = run_steps(c, job.get("steps", []) + [{"controls": 1}, {"text": "page"}])
+                publish("explore", "ok", {"results": res})
+            elif name == "steps":
+                res = run_steps(c, job["steps"])
+                publish(job.get("sensor", "steps"), "ok", {"results": res})
+            elif name in RECIPES:
+                res = run_steps(c, RECIPES[name])
+                publish(name, "ok", {"results": res})
+            elif name in SCHEDULED:
+                out = {}
+                for r in SCHEDULED[name]:
+                    try:
+                        out[r] = run_steps(c, RECIPES[r])
+                    except Exception as e:  # keep going with the other reports
+                        out[r] = {"error": str(e)}
+                publish(name, dt.date.today().isoformat(), {"reports": out})
+            else:
+                raise RuntimeError(f"unknown job {name}")
+            status("idle", name)
+        except Exception as e:
+            log(traceback.format_exc())
+            status(f"error: {e}"[:250], name)
+            try:
+                publish("last_error", "error", {"job": name, "error": str(e)[:2000],
+                                                "controls": c.controls()})
+            except Exception:
+                pass
+        finally:
+            c.close()
+
+
+# ---------------------------------------------------------------- loops
+def stdin_loop():
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            job = json.loads(line)
+            if isinstance(job, str):
+                job = {"job": job}
+        except json.JSONDecodeError:
+            job = {"job": line}
+        jobs.put(job)
+
+
+def schedule_loop():
+    done = set()
+    while True:
+        try:
+            opts = options()
+            now = dt.datetime.now()
+            if now.weekday() != 5:  # Saturday (Mon=0 .. Sun=6) has no reports
+                for key in ("morning", "midday", "evening"):
+                    hhmm = opts.get(f"{key}_time", "")
+                    tag = f"{now.date()}-{key}"
+                    if hhmm and now.strftime("%H:%M") == hhmm and tag not in done:
+                        done.add(tag)
+                        jobs.put({"job": key})
+        except Exception:
+            log(traceback.format_exc())
+        time.sleep(20)
+
+
+def main():
+    log("Renly Agent started")
+    status("idle")
+    threading.Thread(target=stdin_loop, daemon=True).start()
+    threading.Thread(target=schedule_loop, daemon=True).start()
+    while True:
+        job = jobs.get()
+        try:
+            do_job(job)
+        except Exception:
+            log(traceback.format_exc())
+
+
+if __name__ == "__main__":
+    main()
