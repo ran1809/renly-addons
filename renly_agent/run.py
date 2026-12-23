@@ -619,6 +619,28 @@ def invoice_notes_text(text):
     return "\n".join(re.sub(r"\s{2,}", "  ", l).strip() for l in lines[start + 1:end] if l.strip())
 
 
+SERIAL_RE = re.compile(r"(?<![A-Z0-9])(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*\d)[A-Z0-9]{8,14}(?![A-Z0-9])")
+ITEM_LINE_RE = re.compile(r"^-?[\d,]+(?:\.\d+)?\s{2,}-?[\d,]+(?:\.\d+)?\s{2,}")
+
+
+def device_note(notes, row):
+    """The note lines printed under this device's item line in the invoice."""
+    items, cur = [], None
+    for l in notes.splitlines():
+        if ITEM_LINE_RE.match(l):
+            cur = {"line": l, "note": []}
+            items.append(cur)
+        elif cur is not None:
+            cur["note"].append(l)
+    if not items:
+        return ""
+    amt = str(row.get("amount", "")).split(".")[0]
+    codes = re.findall(r"\d{12,14}", row.get("name", ""))
+    pick = next((i for i in items if any(cd in i["line"] for cd in codes)), None) \
+        or next((i for i in items if i["line"].startswith(amt + " ")), None) or items[0]
+    return " ".join(pick["note"])
+
+
 def open_invoice_pdfs(c, docs, max_pages=12):
     """Read-only: open each document's PDF copy from העתקי מסמך, paging through the list."""
     p = c.page
@@ -667,10 +689,14 @@ def serials_check(c, job):
     for r in devs:
         txt = texts.get(r["doc"], "")
         notes = invoice_notes_text(txt) if txt and not txt.startswith("ERROR") else ""
-        imeis = IMEI_RE.findall(notes)
+        note = device_note(notes, r)
+        imeis = IMEI_RE.findall(note)
+        serial = SERIAL_RE.findall(note)
+        warranty = " ".join(re.findall(r"[\u0590-\u05FF]+", note))
         out.append({"doc": r["doc"], "date": r.get("date"), "hour": r.get("hour"), "name": r.get("name"),
                     "amount": r.get("amount"), "found": bool(txt) and not txt.startswith("ERROR"),
-                    "imei": imeis, "ok": bool(imeis), "notes": notes[:600]})
+                    "imei": imeis, "serial": serial, "warranty": warranty, "note": note[:300],
+                    "ok": bool(imeis or serial), "notes": notes[:600]})
     day = (now().date() - dt.timedelta(days=days_back)).isoformat()
     bad = [o for o in out if not o["ok"]]
     publish(job.get("sensor", "serials"), f"{len(bad)} missing", {"devices": out, "report_date": day,
