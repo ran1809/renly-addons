@@ -86,12 +86,12 @@ class Guard(threading.Thread):
             elif time.time() - self.start_t > JOB_TIMEOUT_S:
                 self.reason = "job timeout"
             if self.reason:
-                log(f"guard: stopping browser: {self.reason}")
+                log(f"guard: {self.reason} - restarting add-on")
                 try:
-                    self.killer()
+                    status(f"stopped: {self.reason}")
                 except Exception:
                     pass
-                return
+                os._exit(1)  # the HA watchdog starts us again, clean
 
 
 # ---------------------------------------------------------------- publishing
@@ -267,11 +267,20 @@ class CashOnTab:
                 for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000));
                 return btoa(s); }""", [off, step])))
         p.evaluate("() => { window.__renlyPdf = null; }")
-        import pdfplumber
         data = b"".join(chunks)
-        with pdfplumber.open(io.BytesIO(data)) as pdf:
-            text = "\n".join((pg.extract_text() or "") for pg in pdf.pages)
-        return fix_rtl(text)[:MAX_TEXT]
+        log(f"report PDF {len(data) // 1024} KB")
+        with open("/tmp/report.pdf", "wb") as f:
+            f.write(data)
+        import resource
+        import subprocess
+
+        def limit():
+            resource.setrlimit(resource.RLIMIT_AS, (500 * 1024 * 1024,) * 2)
+        out = subprocess.run(["pdftotext", "-layout", "-enc", "UTF-8", "/tmp/report.pdf", "-"],
+                             capture_output=True, timeout=90, preexec_fn=limit)
+        text = out.stdout.decode("utf-8", "replace")
+        log(f"report text {len(text)} chars")
+        return text[:MAX_TEXT]
 
 
 def fix_rtl(text):
