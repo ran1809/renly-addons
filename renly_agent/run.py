@@ -387,7 +387,7 @@ RECIPES = {
               {"click": "הצג דו\"ח"}, {"pdf": "sales"}],
 }
 SCHEDULED = {"morning": ["dashboard", "stock", "sales"],
-             "midday": ["dashboard", "sales"],
+             "midday": ["dashboard", "sales", "stock"],
              "evening": ["dashboard", "sales", "stock"]}
 
 
