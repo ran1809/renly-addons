@@ -476,6 +476,8 @@ def do_job(job):
                 publish(job.get("sensor", "steps"), "ok", {"results": res})
             elif name == "watch_general":
                 watch_general(c)
+            elif name == "serials":
+                serials_check(c, job)
             elif name in RECIPES:
                 res = run_steps(c, RECIPES[name])
                 publish(name, "ok", {"results": res})
@@ -587,6 +589,93 @@ def sales_rows(text):
 GENERAL_STEPS = [{"home": 1}, {"menu": "דוחות מכירות"}, {"tab": "מפורט"},
                  {"select": "דוח מכירות מפורט לפי", "option": "מסמך"}, {"range": []},
                  {"click": "הצג דו\"ח"}, {"pdf": "sales"}]
+
+
+DEVICE_NAME_RE = re.compile(r"iphone|איפון|galaxy|samsung|note|redmi|xiaomi|pixel", re.I)
+IMEI_RE = re.compile(r"(?<!\d)\d{15}(?!\d)")
+
+
+def device_sales(rows):
+    out = []
+    for r in rows:
+        name = r.get("name", "")
+        try:
+            amt = float(str(r.get("amount", "0")).replace(",", ""))
+        except ValueError:
+            amt = 0
+        if amt <= 0:
+            continue
+        if name.startswith("מכשירים") or (r.get("code") == "כללי" and DEVICE_NAME_RE.search(name) and amt >= 500):
+            out.append(r)
+    return out
+
+
+def invoice_notes_text(text):
+    """Lines between the items header and the totals line: item lines and their notes."""
+    t = re.sub("[\u200e\u200f\u202a-\u202e]", "", text)
+    lines = t.splitlines()
+    start = next((i for i, l in enumerate(lines) if "תיאור" in l and "קוד" in l), 0)
+    end = next((i for i, l in enumerate(lines) if "סה\"כ שורות" in l), len(lines))
+    return "\n".join(re.sub(r"\s{2,}", "  ", l).strip() for l in lines[start + 1:end] if l.strip())
+
+
+def open_invoice_pdfs(c, docs, max_pages=12):
+    """Read-only: open each document's PDF copy from העתקי מסמך, paging through the list."""
+    p = c.page
+    c.home()
+    c.menu("מסמכים")
+    c.tab("העתקי מסמך")
+    time.sleep(4)
+    need, got = list(dict.fromkeys(docs)), {}
+    for _ in range(max_pages):
+        for d in list(need):
+            loc = p.locator(f"tr[data-row-key^='{d}#'] .anticon-file-pdf")
+            if loc.count() == 0:
+                continue
+            p.evaluate("() => document.querySelectorAll('iframe').forEach(f => { if ((f.src||'').startsWith('blob:')) f.removeAttribute('src'); })")
+            loc.first.click()
+            time.sleep(1.5)
+            try:
+                got[d] = c.pdf_text(wait=25)
+            except Exception as e:
+                got[d] = f"ERROR {e}"
+            need.remove(d)
+            p.keyboard.press("Escape")
+            time.sleep(1)
+        if not need:
+            break
+        nxt = p.locator("li.ant-pagination-next:not(.ant-pagination-disabled)")
+        if nxt.count() == 0:
+            break
+        nxt.first.click()
+        time.sleep(2.5)
+    return got, need
+
+
+def serials_check(c, job):
+    """For each device sold on the day, check that the invoice line notes hold an IMEI/serial."""
+    days_back = int(job.get("days_back") or 0)
+    steps = [dict(st) for st in RECIPES["sales"]]
+    for st in steps:
+        if "range" in st and days_back:
+            st["days_back"] = days_back
+    res = run_steps(c, steps)
+    rows = next((x.get("rows", []) for x in res if x.get("pdf") == "sales"), [])
+    devs = job.get("docs") and [r for r in rows if r.get("doc") in job["docs"]] or device_sales(rows)
+    texts, missing = open_invoice_pdfs(c, [r["doc"] for r in devs])
+    out = []
+    for r in devs:
+        txt = texts.get(r["doc"], "")
+        notes = invoice_notes_text(txt) if txt and not txt.startswith("ERROR") else ""
+        imeis = IMEI_RE.findall(notes)
+        out.append({"doc": r["doc"], "date": r.get("date"), "hour": r.get("hour"), "name": r.get("name"),
+                    "amount": r.get("amount"), "found": bool(txt) and not txt.startswith("ERROR"),
+                    "imei": imeis, "ok": bool(imeis), "notes": notes[:600]})
+    day = (now().date() - dt.timedelta(days=days_back)).isoformat()
+    bad = [o for o in out if not o["ok"]]
+    publish(job.get("sensor", "serials"), f"{len(bad)} missing", {"devices": out, "report_date": day,
+            "not_found": missing})
+    log(f"serials: {len(out)} devices, {len(bad)} without serial")
 
 
 def watch_general(c):
