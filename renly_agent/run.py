@@ -405,6 +405,8 @@ def run_steps(c, steps):
             item = {"pdf": st.get("pdf"), "text": txt}
             if st.get("pdf") == "stock":
                 item["rows"] = stock_rows(txt)
+            elif st.get("pdf") == "sales":
+                item["rows"] = sales_rows(txt)
             results.append(item)
         elif "text" in st:
             results.append({"text_of": st.get("text"), "text": c.page_text()})
@@ -433,6 +435,15 @@ def do_job(job):
     name = job.get("job", "explore")
     log(f"job {name}")
     status("running", name)
+    if name == "set_telegram":
+        json.dump({"token": job["token"], "chat_id": job["chat_id"]}, open(TG_FILE, "w"))
+        os.chmod(TG_FILE, 0o600)
+        status("telegram configured", name)
+        return
+    if name == "tg_test":
+        tg_send(job.get("text", "בדיקה"))
+        status("idle", name)
+        return
     opts = options()
     if not opts.get("cashontab_user") or not opts.get("cashontab_password"):
         status("missing credentials in add-on options", name)
@@ -453,6 +464,8 @@ def do_job(job):
             elif name == "steps":
                 res = run_steps(c, job["steps"])
                 publish(job.get("sensor", "steps"), "ok", {"results": res})
+            elif name == "watch_general":
+                watch_general(c)
             elif name in RECIPES:
                 res = run_steps(c, RECIPES[name])
                 publish(name, "ok", {"results": res})
@@ -524,11 +537,101 @@ def schedule_loop():
         time.sleep(20)
 
 
+# ---------------------------------------------------------------- telegram + "כללי" watch
+TG_FILE = "/data/telegram.json"
+SEEN_FILE = "/data/general_seen.json"
+SALE_RE = re.compile(r"^(-?[\d,]+\.\d\d)\s+\S+\s+\S+\s+(-?[\d.,]+)\s+(.*?)\s*(\S+)\s+(\d\d/\d\d/\d{4})\s+(\d\d:?\d*)\S*\s+(\d+)$")
+
+
+def tg_conf():
+    try:
+        return json.load(open(TG_FILE))
+    except Exception:
+        return {}
+
+
+def tg_send(text):
+    c = tg_conf()
+    if not c.get("token") or not c.get("chat_id"):
+        log("telegram not configured")
+        return False
+    r = requests.post(f"https://api.telegram.org/bot{c['token']}/sendMessage",
+                      data={"chat_id": c["chat_id"], "text": text,
+                            "disable_web_page_preview": "true"}, timeout=20)
+    log(f"telegram send: {r.status_code}")
+    return r.ok
+
+
+def sales_rows(text):
+    out = []
+    for r in parse_rows(text):
+        m = SALE_RE.match(r["line"])
+        if not m:
+            continue
+        amount, qty, middle, code, date, hour, doc = m.groups()
+        out.append({"amount": amount, "qty": qty, "name": (middle + " " + r["extra"]).strip(),
+                    "code": code, "date": date, "hour": hour.rstrip(":"), "doc": doc})
+    return out
+
+
+GENERAL_STEPS = [{"home": 1}, {"menu": "דוחות מכירות"}, {"tab": "מפורט"},
+                 {"select": "דוח מכירות מפורט לפי", "option": "מסמך"}, {"range": []},
+                 {"click": "הצג דו\"ח"}, {"pdf": "sales"}]
+
+
+def watch_general(c):
+    res = run_steps(c, GENERAL_STEPS)
+    text = next((x.get("text", "") for x in res if x.get("pdf") == "sales"), "")
+    rows = [r for r in sales_rows(text) if r["code"] == "כללי"]
+    try:
+        seen = set(json.load(open(SEEN_FILE)))
+    except Exception:
+        seen = set()
+    today = now().strftime("%d/%m/%Y")
+    seen = {k for k in seen if k.startswith(today)}
+    new = []
+    for r in rows:
+        key = f"{r['date']}|{r['doc']}|{r['name']}|{r['amount']}"
+        if key not in seen:
+            new.append(r)
+            seen.add(key)
+    if new:
+        lines = ["⚠️ נמכר על קוד \"כללי\" (לא יורד מהמלאי):", ""]
+        for i, r in enumerate(new, 1):
+            q = "" if r["qty"] in ("1.00", "1") else f" × {r['qty'].rstrip('0').rstrip('.')}"
+            lines.append(f"{i}. {r['name']}{q} — {r['amount']} ₪ (שעה {r['hour']}, מסמך {r['doc']})")
+        lines += ["", "אם זה מוצר שיש לו קוד בקופה — כדאי לתקן את המכירה או את המלאי."]
+        if tg_send("\n".join(lines)):
+            json.dump(sorted(seen), open(SEEN_FILE, "w"))
+    else:
+        json.dump(sorted(seen), open(SEEN_FILE, "w"))
+    publish("general_watch", now().strftime("%H:%M"), {"today_general": rows, "new": len(new)})
+
+
+def watch_loop():
+    last = None
+    while True:
+        try:
+            n = now()
+            wd = n.weekday()  # Mon=0 .. Fri=4, Sat=5, Sun=6
+            hm = n.hour * 60 + n.minute
+            open_ = (wd in (6, 0, 1, 2, 3) and 9 * 60 <= hm <= 19 * 60 + 40) or \
+                    (wd == 4 and 9 * 60 <= hm <= 14 * 60 + 30)
+            slot = (n.date(), hm // 30)
+            if open_ and tg_conf().get("token") and slot != last and jobs.empty() and n.minute % 30 >= 5:
+                last = slot
+                jobs.put({"job": "watch_general"})
+        except Exception:
+            log(traceback.format_exc())
+        time.sleep(60)
+
+
 def main():
     log("Renly Agent started")
     status("idle")
     threading.Thread(target=stdin_loop, daemon=True).start()
-    # schedule is driven by the cloud scheduled tasks (stdin jobs); no internal timer
+    # reports are driven by the cloud scheduled tasks (stdin jobs); only the "כללי" watch runs here
+    threading.Thread(target=watch_loop, daemon=True).start()
     while True:
         job = jobs.get()
         try:
