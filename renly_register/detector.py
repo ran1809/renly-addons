@@ -153,6 +153,9 @@ def append_event_file(opt, name, state, metric):
 
 
 def post_event(opt, name, state, snapshot_jpg):
+    """POST the event to the HA webhook as JSON (read in HA via trigger.json).
+    JSON parses reliably on the HA webhook; the HA brain grabs its own fresh
+    camera snapshot when it needs an image, so no file is attached here."""
     url = f"{opt['ha_base_url']}/api/webhook/{opt['ha_webhook_id']}"
     payload = {
         "region": name,
@@ -160,11 +163,7 @@ def post_event(opt, name, state, snapshot_jpg):
         "ts": datetime.now(timezone.utc).isoformat(),
     }
     try:
-        if opt.get("post_snapshot") and snapshot_jpg is not None:
-            files = {"snapshot": ("frame.jpg", snapshot_jpg, "image/jpeg")}
-            requests.post(url, data=payload, files=files, timeout=10)
-        else:
-            requests.post(url, json=payload, timeout=10)
+        requests.post(url, json=payload, timeout=10)
     except Exception as exc:  # noqa: BLE001
         log(f"WARN webhook post failed ({name}->{state}): {exc}")
 
@@ -228,8 +227,7 @@ def run(opt):
                     log(f"EVENT {name} -> {label} (metric={metric:.1f})")
                     if not calibrate:
                         append_event_file(opt, name, label, metric)
-                        _, jpg = cv2.imencode(".jpg", frame)
-                        post_event(opt, name, label, jpg.tobytes())
+                        post_event(opt, name, label, None)
                     if not now_open:
                         last_closed_since[name] = time.time()
             else:
