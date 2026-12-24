@@ -51,6 +51,7 @@ DEFAULTS = {
     "frame_height": 1080,
     "post_snapshot": True,
     "calibrate": False,
+    "events_dir": "/share/renly_register",
     "drawer_roi": "760,690,1180,1010",
     "drawer_open_below": 95,
     "drawer_closed_above": 120,
@@ -129,6 +130,28 @@ def decide(region, metric, is_open):
     return is_open
 
 
+def append_event_file(opt, name, state, metric):
+    """Append each transition to /share/renly_register/<date>.jsonl so the
+    evening reconciliation (and debugging) has a durable record, independent
+    of the webhook. One JSON object per line."""
+    try:
+        d = opt.get("events_dir") or "/share/renly_register"
+        os.makedirs(d, exist_ok=True)
+        now_local = datetime.now()
+        path = os.path.join(d, f"{now_local.date().isoformat()}.jsonl")
+        rec = {
+            "region": name,
+            "state": state,
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "local": now_local.isoformat(timespec="seconds"),
+            "metric": round(float(metric), 1),
+        }
+        with open(path, "a") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception as exc:  # noqa: BLE001
+        log(f"WARN could not write event file ({name}->{state}): {exc}")
+
+
 def post_event(opt, name, state, snapshot_jpg):
     url = f"{opt['ha_base_url']}/api/webhook/{opt['ha_webhook_id']}"
     payload = {
@@ -204,6 +227,7 @@ def run(opt):
                     label = "open" if now_open else "closed"
                     log(f"EVENT {name} -> {label} (metric={metric:.1f})")
                     if not calibrate:
+                        append_event_file(opt, name, label, metric)
                         _, jpg = cv2.imencode(".jpg", frame)
                         post_event(opt, name, label, jpg.tobytes())
                     if not now_open:

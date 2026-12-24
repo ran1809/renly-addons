@@ -1,5 +1,5 @@
 name: Renly Register Detector
-version: "1.0.0"
+version: "1.0.1"
 slug: renly_register
 description: >-
   Watches the shop register camera and reports cash-drawer and change-cabinet
@@ -16,6 +16,9 @@ timezone: Asia/Jerusalem
 # host_network lets the add-on reach the shop LAN (10.0.0.x) over the Tailscale
 # subnet route, the same way the go2rtc add-on already does.
 host_network: true
+# /share holds the daily event log that the evening reconciliation reads.
+map:
+  - share:rw
 options:
   rtsp_url: "rtsp://10.0.0.5:554/chID=3&streamType=sub"
   ha_base_url: "http://100.123.13.72"
@@ -26,6 +29,7 @@ options:
   frame_height: 1080
   post_snapshot: true
   calibrate: false
+  events_dir: "/share/renly_register"
   drawer_roi: "760,690,1180,1010"
   drawer_open_below: 95
   drawer_closed_above: 120
@@ -43,6 +47,7 @@ schema:
   frame_height: int
   post_snapshot: bool
   calibrate: bool
+  events_dir: str
   drawer_roi: str
   drawer_open_below: int
   drawer_closed_above: int
