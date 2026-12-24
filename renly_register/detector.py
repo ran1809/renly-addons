@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""
+Renly register-drawer / change-cabinet detector — Home Assistant App edition.
+
+Watches the overhead register camera (Provision NVR, channel 3) and reports
+OPEN/CLOSED transitions of two regions to Home Assistant over a webhook:
+
+  * drawer  - the cash drawer (dark tray with bills/coins when open)
+  * cabinet - the change-cabinet door (light panel protrudes when open)
+
+Modular by design:
+  * Detection only. HA owns the Autosoft cross-check, the classification
+    (sale / change / anomaly), the Telegram alerts and the dashboard.
+  * All tuning (RTSP URL, ROIs, thresholds, webhook) comes from the add-on
+    Options screen (/data/options.json) — no code edits to re-tune.
+  * Packaged as an HA App, so it installs in one click and travels with HA
+    backups to any machine. When Frigate replaces it later, Frigate posts to
+    the SAME webhook and the HA brain is unchanged.
+
+Detection method per region:
+  drawer  -> mean brightness. CLOSED = bright counter, OPEN = darker tray.
+             Threshold with hysteresis.
+  cabinet -> mean absolute difference from a stored CLOSED reference. Low
+             contrast, so structural diff beats brightness. The reference
+             auto-refreshes while confidently closed, to ride lighting drift.
+
+Set calibrate: true in the Options to print live ROI metrics (for tuning the
+thresholds against real openings) instead of posting events.
+"""
+
+import json
+import os
+import sys
+import time
+from datetime import datetime, timezone
+
+import cv2
+import numpy as np
+import requests
+
+OPTIONS_PATH = "/data/options.json"   # written by Home Assistant
+
+# ---- defaults; every key is overridden by the add-on Options ----------------
+DEFAULTS = {
+    "rtsp_url": "rtsp://10.0.0.5:554/chID=3&streamType=sub",
+    "ha_base_url": "http://100.123.13.72",
+    "ha_webhook_id": "renly_register",
+    "poll_seconds": 1.0,
+    "debounce_frames": 3,
+    "frame_width": 1920,
+    "frame_height": 1080,
+    "post_snapshot": True,
+    "calibrate": False,
+    "drawer_roi": "760,690,1180,1010",
+    "drawer_open_below": 95,
+    "drawer_closed_above": 120,
+    "cabinet_roi": "560,760,800,910",
+    "cabinet_open_above": 22,
+    "cabinet_closed_below": 12,
+    "cabinet_ref_refresh_seconds": 30,
+}
+
+
+def log(msg):
+    print(f"{datetime.now().isoformat(timespec='seconds')} {msg}", flush=True)
+
+
+def load_options():
+    opt = dict(DEFAULTS)
+    if os.path.exists(OPTIONS_PATH):
+        try:
+            with open(OPTIONS_PATH) as fh:
+                opt.update(json.load(fh))
+        except Exception as exc:  # noqa: BLE001
+            log(f"WARN could not read options.json: {exc}")
+    return opt
+
+
+def parse_roi(s):
+    x1, y1, x2, y2 = (int(v) for v in str(s).split(","))
+    return [x1, y1, x2, y2]
+
+
+def build_regions(opt):
+    return {
+        "drawer": {
+            "method": "brightness",
+            "roi": parse_roi(opt["drawer_roi"]),
+            "open_below": opt["drawer_open_below"],
+            "closed_above": opt["drawer_closed_above"],
+        },
+        "cabinet": {
+            "method": "refdiff",
+            "roi": parse_roi(opt["cabinet_roi"]),
+            "open_above": opt["cabinet_open_above"],
+            "closed_below": opt["cabinet_closed_below"],
+            "ref_refresh_closed_seconds": opt["cabinet_ref_refresh_seconds"],
+        },
+    }
+
+
+def crop(frame, roi):
+    x1, y1, x2, y2 = roi
+    return frame[y1:y2, x1:x2]
+
+
+def region_metric(gray_roi, region, reference):
+    if region["method"] == "brightness":
+        return float(gray_roi.mean())
+    if reference is None:
+        return 0.0
+    if reference.shape != gray_roi.shape:
+        reference = cv2.resize(reference, (gray_roi.shape[1], gray_roi.shape[0]))
+    return float(cv2.absdiff(gray_roi, reference).mean())
+
+
+def decide(region, metric, is_open):
+    """Hysteresis: returns the new boolean open-state."""
+    if region["method"] == "brightness":
+        if not is_open and metric < region["open_below"]:
+            return True
+        if is_open and metric > region["closed_above"]:
+            return False
+    else:  # refdiff
+        if not is_open and metric > region["open_above"]:
+            return True
+        if is_open and metric < region["closed_below"]:
+            return False
+    return is_open
+
+
+def post_event(opt, name, state, snapshot_jpg):
+    url = f"{opt['ha_base_url']}/api/webhook/{opt['ha_webhook_id']}"
+    payload = {
+        "region": name,
+        "state": state,  # "open" / "closed"
+        "ts": datetime.now(timezone.utc).isoformat(),
+    }
+    try:
+        if opt.get("post_snapshot") and snapshot_jpg is not None:
+            files = {"snapshot": ("frame.jpg", snapshot_jpg, "image/jpeg")}
+            requests.post(url, data=payload, files=files, timeout=10)
+        else:
+            requests.post(url, json=payload, timeout=10)
+    except Exception as exc:  # noqa: BLE001
+        log(f"WARN webhook post failed ({name}->{state}): {exc}")
+
+
+def open_capture(opt):
+    # TCP transport for RTSP over the VPN (UDP loses frames).
+    os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
+    return cv2.VideoCapture(opt["rtsp_url"], cv2.CAP_FFMPEG)
+
+
+def run(opt):
+    calibrate = bool(opt.get("calibrate"))
+    regions = build_regions(opt)
+    fw, fh = int(opt["frame_width"]), int(opt["frame_height"])
+    poll = float(opt["poll_seconds"])
+    debounce = int(opt["debounce_frames"])
+
+    log(f"starting detector on {opt['rtsp_url']} (calibrate={calibrate})")
+    log(f"webhook -> {opt['ha_base_url']}/api/webhook/{opt['ha_webhook_id']}")
+    cap = open_capture(opt)
+
+    state = {n: {"open": False, "pending": None, "count": 0} for n in regions}
+    references = {n: None for n in regions}
+    last_closed_since = {n: time.time() for n in regions}
+
+    backoff = 1.0
+    while True:
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            log(f"frame grab failed; reconnecting in {backoff:.0f}s")
+            cap.release()
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 30)
+            cap = open_capture(opt)
+            continue
+        backoff = 1.0
+
+        if (frame.shape[1], frame.shape[0]) != (fw, fh):
+            frame = cv2.resize(frame, (fw, fh))
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+        for name, region in regions.items():
+            groi = crop(gray, region["roi"])
+            metric = region_metric(groi, region, references[name])
+            now_open = decide(region, metric, state[name]["open"])
+
+            if calibrate:
+                log(f"CAL {name}: metric={metric:6.1f} open={now_open}")
+
+            if now_open != state[name]["open"]:
+                if state[name]["pending"] == now_open:
+                    state[name]["count"] += 1
+                else:
+                    state[name]["pending"] = now_open
+                    state[name]["count"] = 1
+                if state[name]["count"] >= debounce:
+                    state[name]["open"] = now_open
+                    state[name]["pending"] = None
+                    state[name]["count"] = 0
+                    label = "open" if now_open else "closed"
+                    log(f"EVENT {name} -> {label} (metric={metric:.1f})")
+                    if not calibrate:
+                        _, jpg = cv2.imencode(".jpg", frame)
+                        post_event(opt, name, label, jpg.tobytes())
+                    if not now_open:
+                        last_closed_since[name] = time.time()
+            else:
+                state[name]["pending"] = None
+                state[name]["count"] = 0
+                if not now_open and region["method"] == "refdiff":
+                    stable = time.time() - last_closed_since[name]
+                    if stable >= region.get("ref_refresh_closed_seconds", 30):
+                        references[name] = groi.copy()
+                        last_closed_since[name] = time.time()
+
+            if region["method"] == "refdiff" and references[name] is None \
+                    and not state[name]["open"]:
+                references[name] = groi.copy()
+
+        time.sleep(poll)
+
+
+def main():
+    opt = load_options()
+    try:
+        run(opt)
+    except KeyboardInterrupt:
+        log("stopped by user")
+        sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()

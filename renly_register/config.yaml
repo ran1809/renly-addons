@@ -1,0 +1,52 @@
+name: Renly Register Detector
+version: "1.0.0"
+slug: renly_register
+description: >-
+  Watches the shop register camera and reports cash-drawer and change-cabinet
+  open/close events to Home Assistant. Lightweight frame analysis (no neural
+  net) — runs on the T530 and travels with HA backups to any machine.
+url: "https://github.com/ran1809/renly-addons"
+arch:
+  - amd64
+  - aarch64
+startup: application
+boot: manual
+init: false
+timezone: Asia/Jerusalem
+# host_network lets the add-on reach the shop LAN (10.0.0.x) over the Tailscale
+# subnet route, the same way the go2rtc add-on already does.
+host_network: true
+options:
+  rtsp_url: "rtsp://10.0.0.5:554/chID=3&streamType=sub"
+  ha_base_url: "http://100.123.13.72"
+  ha_webhook_id: "renly_register"
+  poll_seconds: 1.0
+  debounce_frames: 3
+  frame_width: 1920
+  frame_height: 1080
+  post_snapshot: true
+  calibrate: false
+  drawer_roi: "760,690,1180,1010"
+  drawer_open_below: 95
+  drawer_closed_above: 120
+  cabinet_roi: "560,760,800,910"
+  cabinet_open_above: 22
+  cabinet_closed_below: 12
+  cabinet_ref_refresh_seconds: 30
+schema:
+  rtsp_url: str
+  ha_base_url: str
+  ha_webhook_id: str
+  poll_seconds: float
+  debounce_frames: int
+  frame_width: int
+  frame_height: int
+  post_snapshot: bool
+  calibrate: bool
+  drawer_roi: str
+  drawer_open_below: int
+  drawer_closed_above: int
+  cabinet_roi: str
+  cabinet_open_above: int
+  cabinet_closed_below: int
+  cabinet_ref_refresh_seconds: int
