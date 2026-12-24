@@ -234,30 +234,11 @@ class CashOnTab:
             time.sleep(0.5)
         raise RuntimeError(f"could not pick date {day}")
 
-    def pick_range(self, start, end):
-        """antd v3 RangePicker (inputs with placeholder Start/End): click start day, then end day."""
-        p = self.page
-        p.locator("input[placeholder='Start']").first.click()
-        time.sleep(1)
-        box = p.locator(".ant-calendar-picker-container:visible").last
-        for day in (start, end):
-            title = f"{day:%B} {day.day}, {day.year}"
-            for _ in range(24):
-                cell = box.locator(f"td[title='{title}'] .ant-calendar-date")
-                if cell.count():
-                    cell.first.click()
-                    time.sleep(0.8)
-                    break
-                box.locator(".ant-calendar-prev-month-btn").first.click()
-                time.sleep(0.5)
-            else:
-                raise RuntimeError(f"could not pick date {day}")
-        time.sleep(0.5)
-
     def set_range(self, start, end):
         if not self.page.locator("input.ant-calendar-picker-input[placeholder='התחלה']").count():
-            self.pick_range(start, end)
-            log(f"range picker set {start} - {end}")
+            self.pick_date("Start", start)
+            self.pick_date("End", end)
+            log(f"Start/End set {start} - {end}")
             return
         self.pick_date("התחלה", start)
         self.pick_date("סיום", end)
