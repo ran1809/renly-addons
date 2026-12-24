@@ -234,7 +234,31 @@ class CashOnTab:
             time.sleep(0.5)
         raise RuntimeError(f"could not pick date {day}")
 
+    def pick_range(self, start, end):
+        """antd v3 RangePicker (inputs with placeholder Start/End): click start day, then end day."""
+        p = self.page
+        p.locator("input[placeholder='Start']").first.click()
+        time.sleep(1)
+        box = p.locator(".ant-calendar-picker-container:visible").last
+        for day in (start, end):
+            title = f"{day:%B} {day.day}, {day.year}"
+            for _ in range(24):
+                cell = box.locator(f"td[title='{title}'] .ant-calendar-date")
+                if cell.count():
+                    cell.first.click()
+                    time.sleep(0.8)
+                    break
+                box.locator(".ant-calendar-prev-month-btn").first.click()
+                time.sleep(0.5)
+            else:
+                raise RuntimeError(f"could not pick date {day}")
+        time.sleep(0.5)
+
     def set_range(self, start, end):
+        if not self.page.locator("input.ant-calendar-picker-input[placeholder='התחלה']").count():
+            self.pick_range(start, end)
+            log(f"range picker set {start} - {end}")
+            return
         self.pick_date("התחלה", start)
         self.pick_date("סיום", end)
         vals = self.page.evaluate("() => [...document.querySelectorAll('input.ant-calendar-picker-input')].map(e => e.value)")
@@ -338,6 +362,19 @@ def parse_rows(text):
     return rows
 
 
+TIME_RE = re.compile(r"\b([01]?\d|2[0-3]):[0-5]\d\b")
+
+
+def attendance_rows(text):
+    """Best effort: each line with a time, kept with its text (parsed fully by the report task)."""
+    out = []
+    for line in text.splitlines():
+        line = line.strip()
+        if line and TIME_RE.search(line):
+            out.append(line[:300])
+    return out[:300]
+
+
 def stock_rows(text):
     out = []
     for r in parse_rows(text):
@@ -406,6 +443,9 @@ def run_steps(c, steps):
             limit_text = MAX_TEXT
             if st.get("pdf") == "stock":
                 item["rows"] = stock_rows(txt)
+            elif st.get("pdf") == "attendance":
+                item["rows"] = attendance_rows(txt)
+                limit_text = 20000
             elif st.get("pdf") == "sales":
                 rows = sales_rows(txt)
                 if st.get("codes"):
@@ -432,6 +472,9 @@ RECIPES = {
     "dashboard": [{"home": 1}, {"menu": "חדר מצב"}, {"wait": 3}, {"text": "dashboard"}],
     "stock": [{"home": 1}, {"menu": "מלאי"}, {"tab": "יתרת מלאי פריטים"},
               {"click": "הצג דו\"ח"}, {"pdf": "stock"}],
+    "attendance": [{"home": 1}, {"menu": "עובדים"}, {"tab": "דו\"ח נוכחות"}, {"wait": 2},
+                   {"range": []}, {"click": "מפורט 1", "exact": True},
+                   {"click": "הצג דו\"ח"}, {"pdf": "attendance"}],
     "sales": [{"home": 1}, {"menu": "דוחות מכירות"}, {"tab": "מפורט"},
               {"select": "דוח מכירות מפורט לפי", "option": "מסמך"}, {"range": []},
               {"click": "הצג דו\"ח"}, {"pdf": "sales"}],
