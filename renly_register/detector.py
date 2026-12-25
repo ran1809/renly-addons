@@ -31,6 +31,7 @@ thresholds against real openings) instead of posting events.
 import json
 import os
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -181,6 +182,63 @@ def open_capture(opt):
     return cv2.VideoCapture(opt["rtsp_url"], cv2.CAP_FFMPEG)
 
 
+class FrameReader(threading.Thread):
+    """Continuously drains the RTSP stream in the background, keeping only the
+    newest decoded frame.
+
+    Reading a live RTSP feed only once per second without draining it lets the
+    decoder's receive buffer back up until the DVR resets the connection — the
+    ~4-5 min periodic "frame grab failed" we saw. A dedicated thread that grabs
+    every frame keeps the socket drained and the connection healthy, and always
+    hands the detection loop the freshest frame. Reconnects on its own, fast,
+    so a real drop costs a second, not minutes."""
+
+    def __init__(self, opt):
+        super().__init__(daemon=True)
+        self.opt = opt
+        self._lock = threading.Lock()
+        self._frame = None
+        self._ts = 0.0
+        self.reopens = 0
+        self.stop = threading.Event()
+
+    def _open(self):
+        os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
+        cap = cv2.VideoCapture(self.opt["rtsp_url"], cv2.CAP_FFMPEG)
+        try:
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        except Exception:  # noqa: BLE001
+            pass
+        return cap
+
+    def run(self):
+        cap = self._open()
+        backoff = 1.0
+        while not self.stop.is_set():
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                cap.release()
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 10)
+                cap = self._open()
+                self.reopens += 1
+                continue
+            backoff = 1.0
+            with self._lock:
+                self._frame = frame
+                self._ts = time.time()
+        try:
+            cap.release()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def latest(self):
+        with self._lock:
+            if self._frame is None:
+                return None, self._ts
+            return self._frame.copy(), self._ts
+
+
 def run(opt):
     calibrate = bool(opt.get("calibrate"))
     regions = build_regions(opt)
@@ -190,7 +248,13 @@ def run(opt):
 
     log(f"starting detector on {opt['rtsp_url']} (calibrate={calibrate})")
     log(f"webhook -> {opt['ha_base_url']}/api/webhook/{opt['ha_webhook_id']}")
-    cap = open_capture(opt)
+    reader = FrameReader(opt)
+    reader.start()
+    t0 = time.time()
+    while reader.latest()[0] is None and time.time() - t0 < 30:
+        time.sleep(0.5)
+    if reader.latest()[0] is None:
+        log("WARN no frame within 30s of start; continuing to retry in background")
 
     state = {n: {"open": False, "pending": None, "count": 0} for n in regions}
     references = {n: None for n in regions}
@@ -199,18 +263,20 @@ def run(opt):
     dark_below = float(opt.get("shop_dark_below", 90))
     drawer_roi = regions["drawer"]["roi"]
     was_dark = False
+    last_stream_warn = 0.0
 
-    backoff = 1.0
     while True:
-        ok, frame = cap.read()
-        if not ok or frame is None:
-            log(f"frame grab failed; reconnecting in {backoff:.0f}s")
-            cap.release()
-            time.sleep(backoff)
-            backoff = min(backoff * 2, 30)
-            cap = open_capture(opt)
+        frame, ts = reader.latest()
+        # No fresh frame: the background reader is mid-reconnect. Wait rather
+        # than treat it as a drawer event; warn occasionally so a long outage
+        # is visible in the log.
+        if frame is None or (time.time() - ts) > 15:
+            if time.time() - last_stream_warn > 30:
+                age = int(time.time() - ts) if ts else -1
+                log(f"waiting for stream (last frame {age}s ago, reader reopens={reader.reopens})")
+                last_stream_warn = time.time()
+            time.sleep(poll)
             continue
-        backoff = 1.0
 
         if (frame.shape[1], frame.shape[0]) != (fw, fh):
             frame = cv2.resize(frame, (fw, fh))
