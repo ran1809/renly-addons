@@ -1,5 +1,5 @@
 name: Renly Register Detector
-version: "1.0.2"
+version: "1.0.3"
 slug: renly_register
 description: >-
   Watches the shop register camera and reports cash-drawer and change-cabinet
@@ -37,6 +37,7 @@ options:
   cabinet_open_above: 22
   cabinet_closed_below: 12
   cabinet_ref_refresh_seconds: 30
+  shop_dark_below: 90
 schema:
   rtsp_url: str
   ha_base_url: str
@@ -55,3 +56,4 @@ schema:
   cabinet_open_above: int
   cabinet_closed_below: int
   cabinet_ref_refresh_seconds: int
+  shop_dark_below: int

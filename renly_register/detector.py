@@ -59,6 +59,13 @@ DEFAULTS = {
     "cabinet_open_above": 22,
     "cabinet_closed_below": 12,
     "cabinet_ref_refresh_seconds": 30,
+    # "Lights on" gate. The drawer ROI mean brightness is the signal: a lit,
+    # closed drawer reads ~155-168, an open drawer ~115-120, and a dark shop
+    # (lights off, before opening / after closing) reads well below 90. If the
+    # drawer ROI mean falls below this, the shop is treated as dark/closed and
+    # detection is PAUSED — no OPEN events — so a dark frame is never misread as
+    # an open drawer. Set it between the open-drawer brightness and lights-off.
+    "shop_dark_below": 90,
 }
 
 
@@ -189,6 +196,10 @@ def run(opt):
     references = {n: None for n in regions}
     last_closed_since = {n: time.time() for n in regions}
 
+    dark_below = float(opt.get("shop_dark_below", 90))
+    drawer_roi = regions["drawer"]["roi"]
+    was_dark = False
+
     backoff = 1.0
     while True:
         ok, frame = cap.read()
@@ -204,6 +215,38 @@ def run(opt):
         if (frame.shape[1], frame.shape[0]) != (fw, fh):
             frame = cv2.resize(frame, (fw, fh))
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+        # ---- "lights on" gate -------------------------------------------------
+        # Use the drawer ROI mean as the shop-lit signal. While the shop is dark
+        # (lights off, before opening / after closing), a dark frame reads below
+        # every brightness threshold and would be misread as an open drawer, so
+        # pause detection entirely and never emit OPEN while dark. On entering
+        # the dark state, force any region that was open back to closed so the
+        # HA state stays consistent. References are NOT refreshed while dark, so
+        # a dark frame is never stored as a cabinet "closed" reference.
+        shop_brightness = float(crop(gray, drawer_roi).mean())
+        shop_dark = shop_brightness < dark_below
+        if calibrate:
+            log(f"CAL shop: brightness={shop_brightness:6.1f} dark={shop_dark}")
+        if shop_dark:
+            if not was_dark:
+                log(f"shop dark (brightness={shop_brightness:.1f}) -> detection paused")
+                was_dark = True
+            for name, region in regions.items():
+                state[name]["pending"] = None
+                state[name]["count"] = 0
+                if state[name]["open"]:
+                    state[name]["open"] = False
+                    last_closed_since[name] = time.time()
+                    log(f"EVENT {name} -> closed (shop went dark)")
+                    if not calibrate:
+                        append_event_file(opt, name, "closed", shop_brightness)
+                        post_event(opt, name, "closed", None)
+            time.sleep(poll)
+            continue
+        if was_dark:
+            log(f"shop lit (brightness={shop_brightness:.1f}) -> detection resumed")
+            was_dark = False
 
         for name, region in regions.items():
             groi = crop(gray, region["roi"])
