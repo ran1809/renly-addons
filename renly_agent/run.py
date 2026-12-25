@@ -728,6 +728,9 @@ def serials_check(c, job):
     log(f"serials: {len(out)} devices, {len(bad)} without serial")
 
 
+GENERAL_COSTS_URL = "https://docs.google.com/spreadsheets/d/1IoqMXfzljwQzkb8wy4eZl1IWytwP5u1m0hcLg49miLk/edit#gid=11"
+
+
 def watch_general(c):
     res = run_steps(c, GENERAL_STEPS)
     text = next((x.get("text", "") for x in res if x.get("pdf") == "sales"), "")
@@ -749,7 +752,9 @@ def watch_general(c):
         for i, r in enumerate(new, 1):
             q = "" if r["qty"] in ("1.00", "1") else f" × {r['qty'].rstrip('0').rstrip('.')}"
             lines.append(f"{i}. {r['name']}{q} — {r['amount']} ₪ (שעה {r['hour']}, מסמך {r['doc']})")
-        lines += ["", "אם זה מוצר שיש לו קוד בקופה — כדאי לתקן את המכירה או את המלאי."]
+        lines += ["", "אם זה מוצר שיש לו קוד בקופה — כדאי לתקן את המכירה או את המלאי.",
+                  "", "✏️ עלות למוצר כללי — כתוב בעמודה \"עלות ליחידה\" (אם כבר רשום — אין צורך):",
+                  GENERAL_COSTS_URL]
         if tg_send("\n".join(lines)):
             json.dump(sorted(seen), open(SEEN_FILE, "w"))
     else:
