@@ -840,6 +840,50 @@ def tg_api(method, **data):
         log(f"telegram {method}: {e}")
 
 
+def decode_barcodes(data):
+    """Read EAN/UPC/Code128 barcodes from a photo (no AI, runs here)."""
+    try:
+        from PIL import Image, ImageOps
+        from pyzbar.pyzbar import decode
+    except Exception as e:
+        log(f"barcode libs missing: {e}")
+        return []
+    img = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("L")
+    found = []
+    tries = [img, ImageOps.autocontrast(img)]
+    w, h = img.size
+    if max(w, h) < 1600:
+        tries.append(img.resize((w * 2, h * 2)))
+    for t in list(tries):
+        tries.append(t.rotate(90, expand=True))
+    for t in tries:
+        for b in decode(t):
+            v = b.data.decode("utf-8", "replace").strip()
+            if len(v) == 13 and v.startswith("0") and v.isdigit():
+                v = v[1:]  # UPC-A read as EAN-13; the register keeps the 12-digit form
+            if v and v not in found:
+                found.append(v)
+        if found:
+            break
+    return found
+
+
+def tg_photo_bytes(msg):
+    c = tg_conf()
+    fid = None
+    if msg.get("photo"):
+        fid = msg["photo"][-1]["file_id"]
+    elif (msg.get("document") or {}).get("mime_type", "").startswith("image/"):
+        fid = msg["document"]["file_id"]
+    if not fid:
+        return None
+    r = requests.get(f"https://api.telegram.org/bot{c['token']}/getFile", params={"file_id": fid}, timeout=20)
+    path = r.json().get("result", {}).get("file_path")
+    if not path:
+        return None
+    return requests.get(f"https://api.telegram.org/file/bot{c['token']}/{path}", timeout=30).content
+
+
 def close_kb(nums):
     rows = [[{"text": f"✅ סגור {n}", "callback_data": f"hide:{n}"}] for n in nums[:20]]
     return {"inline_keyboard": rows}
@@ -867,6 +911,8 @@ ALERTS_TEXT = """🔔 התראות מיידיות שנשלחות אליך (כל 
 3. 🔄 תיקון שינה סטטוס (למשל "ממתין להפקת חשבונית").
 4. ✅ תיקון נסגר (יצא מהמודול).
 5. 🌙 בסוף היום — רשימת התיקונים שעדיין פתוחים למחר.
+
+🔎 חיפוש מוצר: כותבים שם/ברקוד, או שולחים תמונה של הברקוד.
 
 כדי לסגור תיקון מהרשימות שלי: כפתור "✅ סגור" מתחת להודעה, או לכתוב: סגור 101201894
 
@@ -1326,6 +1372,20 @@ def bot_loop():
             if str(m.get("chat", {}).get("id")) != str(conf.get("chat_id")):
                 continue
             text = (m.get("text") or "").strip()
+            if not text and (m.get("photo") or m.get("document")):
+                try:
+                    data = tg_photo_bytes(m)
+                    codes = decode_barcodes(data) if data else []
+                except Exception as e:
+                    log(f"photo: {e}")
+                    codes = []
+                if codes:
+                    tg_send(f"📷 זיהיתי ברקוד {codes[0]} — מחפש בקופה…")
+                    jobs.put({"job": "bot", "cmd": "search", "q": codes[0], "cost": pending != "stock"})
+                else:
+                    tg_send("📷 לא מצאתי ברקוד בתמונה.\nצלם מקרוב את המדבקה עם הברקוד (ישר, עם תאורה), או כתוב את שם המוצר.")
+                pending = None
+                continue
             if not text:
                 continue
             busy = "" if jobs.empty() else " (יש עבודה אחת לפניי, זה ייקח קצת יותר)"
@@ -1339,7 +1399,7 @@ def bot_loop():
                 tg_send(ALERTS_TEXT, keyboard=True)
             elif text in (B_COST, B_STOCK):
                 pending = "cost" if text == B_COST else "stock"
-                tg_send("✍️ כתוב שם מוצר או ברקוד:")
+                tg_send("✍️ כתוב שם מוצר או ברקוד — או צלם את הברקוד של המוצר 📷")
             elif text in BOT_COMMANDS:
                 pending = None
                 tg_send(f"⏳ בודק בקופה{busy}…")
