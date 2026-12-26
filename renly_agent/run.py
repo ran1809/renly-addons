@@ -478,6 +478,14 @@ def do_job(job):
         tg_send(job.get("text", "בדיקה"))
         status("idle", name)
         return
+    if name == "set_thresholds":
+        json.dump(job.get("items", []), open(THRESH_FILE, "w"), ensure_ascii=False)
+        status(f"thresholds: {len(job.get('items', []))}", name)
+        return
+    if name == "menu":
+        tg_menu()
+        status("idle", name)
+        return
     opts = options()
     if not opts.get("cashontab_user") or not opts.get("cashontab_password"):
         status("missing credentials in add-on options", name)
@@ -500,6 +508,10 @@ def do_job(job):
                 publish(job.get("sensor", "steps"), "ok", {"results": res})
             elif name == "watch_general":
                 watch_general(c)
+            elif name == "watch":
+                watch_all(c)
+            elif name == "bot":
+                bot_job(c, job)
             elif name == "serials":
                 serials_check(c, job)
             elif name in RECIPES:
@@ -586,16 +598,21 @@ def tg_conf():
         return {}
 
 
-def tg_send(text):
+def tg_send(text, keyboard=False):
     c = tg_conf()
     if not c.get("token") or not c.get("chat_id"):
         log("telegram not configured")
         return False
-    r = requests.post(f"https://api.telegram.org/bot{c['token']}/sendMessage",
-                      data={"chat_id": c["chat_id"], "text": text,
-                            "disable_web_page_preview": "true"}, timeout=20)
-    log(f"telegram send: {r.status_code}")
-    return r.ok
+    ok = True
+    parts = [text[i:i + 3900] for i in range(0, len(text), 3900)] or [""]
+    for part in parts:
+        data = {"chat_id": c["chat_id"], "text": part, "disable_web_page_preview": "true"}
+        if keyboard:
+            data["reply_markup"] = json.dumps(MENU_KEYBOARD, ensure_ascii=False)
+        r = requests.post(f"https://api.telegram.org/bot{c['token']}/sendMessage", data=data, timeout=20)
+        log(f"telegram send: {r.status_code}")
+        ok = ok and r.ok
+    return ok
 
 
 def sales_rows(text):
@@ -769,15 +786,496 @@ def watch_loop():
             n = now()
             wd = n.weekday()  # Mon=0 .. Fri=4, Sat=5, Sun=6
             hm = n.hour * 60 + n.minute
-            open_ = (wd in (6, 0, 1, 2, 3) and 9 * 60 <= hm <= 19 * 60 + 40) or \
-                    (wd == 4 and 9 * 60 <= hm <= 14 * 60 + 30)
-            slot = (n.date(), hm // 30)
-            if open_ and tg_conf().get("token") and slot != last and jobs.empty() and n.minute % 30 >= 5:
+            open_ = (wd in (6, 0, 1, 2, 3) and 9 * 60 <= hm <= 20 * 60) or \
+                    (wd == 4 and 9 * 60 <= hm <= 14 * 60 + 45)
+            slot = (n.date(), hm // 20)
+            if open_ and tg_conf().get("token") and slot != last and jobs.empty() and n.minute % 20 >= 3:
                 last = slot
-                jobs.put({"job": "watch_general"})
+                jobs.put({"job": "watch"})
         except Exception:
             log(traceback.format_exc())
         time.sleep(60)
+
+
+# ---------------------------------------------------------------- repairs watch + bot menu
+THRESH_FILE = "/data/thresholds.json"
+REPAIRS_FILE = "/data/repairs_state.json"
+OFFSET_FILE = "/data/tg_offset.json"
+LAB_SHEET_URL = "https://docs.google.com/spreadsheets/d/1lnGWb5TCu5z8UNLYaGp5Fxb8dWQwgGztUlDBKd0fmf8/edit"
+
+B_SALES = "💰 מכירות עד עכשיו"
+B_RETURNS = "↩️ החזרות היום"
+B_COST = "🔎 מחיר עלות"
+B_STOCK = "📦 כמה במלאי"
+B_DEVICES = "📱 מכשירים היום"
+B_LAB = "🔧 מעבדה"
+B_GENERAL = "🧾 כלליים היום"
+B_STAFF = "👥 מי בעבודה"
+B_COMPARE = "📊 מול שבוע שעבר"
+B_LOW = "⚠️ חסר במלאי"
+B_ALERTS = "🔔 ההתראות שלי"
+MENU_KEYBOARD = {"keyboard": [[B_SALES, B_RETURNS], [B_COST, B_STOCK], [B_DEVICES, B_LAB],
+                              [B_GENERAL, B_STAFF], [B_COMPARE, B_LOW], [B_ALERTS]],
+                 "resize_keyboard": True, "is_persistent": True}
+
+ALERTS_TEXT = """🔔 התראות מיידיות שנשלחות אליך (כל 20 דקות בשעות הפתיחה):
+
+1. 🧾 מכירה על קוד "כללי" — עם קישור למילוי עלות.
+2. 🔧 תיקון חדש נפתח במודול התיקונים — לקוח, דגם, תקלה, מחיר שסוכם, מי פתח.
+3. 🔄 תיקון שינה סטטוס (למשל "ממתין להפקת חשבונית").
+4. ✅ תיקון נסגר (יצא מהמודול).
+5. 🌙 בסוף היום — רשימת התיקונים שעדיין פתוחים למחר.
+
+בנוסף, הדוחות הקבועים: בוקר, צהריים, ערב, שישי, שבועי וחודשי."""
+
+CATS = [("מעבדה", lambda r: r["code"] == "999"),
+        ("כללי", lambda r: r["code"] == "כללי"),
+        ("מכשירים", lambda r: r["name"].startswith("מכשירים")),
+        ("כיסויים", lambda r: r["code"] in ("3", "4", "5", "8", "89")),
+        ("מדבקות", lambda r: r["code"] in ("6", "6000", "60000")),
+        ("טוקמן", lambda r: r["code"] == "26"),
+        ("וירוסים", lambda r: r["code"] == "9"),
+        ("סרטוני AI", lambda r: r["code"] == "99910300013")]
+
+
+def money(x):
+    return f"{x:,.0f} ₪"
+
+
+def amt(r):
+    try:
+        return float(str(r.get("amount", "0")).replace(",", ""))
+    except ValueError:
+        return 0.0
+
+
+def qty(r):
+    try:
+        return float(str(r.get("qty", "0")).replace(",", ""))
+    except ValueError:
+        return 0.0
+
+
+def cat_of(r):
+    for name, f in CATS:
+        if f(r):
+            return name
+    return "אביזרים"
+
+
+def sales_for(c, day=None, until=None):
+    steps = [dict(st) for st in GENERAL_STEPS]
+    if day:
+        for st in steps:
+            if "range" in st:
+                st["range"] = [day.isoformat()]
+    res = run_steps(c, steps)
+    text = next((x.get("text", "") for x in res if x.get("pdf") == "sales"), "")
+    rows = sales_rows(text)
+    if until:
+        rows = [r for r in rows if (r.get("hour") or "00:00").zfill(5) <= until]
+    return rows
+
+
+def summarize(rows):
+    docs = {r["doc"] for r in rows if amt(r) > 0}
+    total = sum(amt(r) for r in rows)
+    by = {}
+    for r in rows:
+        k = cat_of(r)
+        by.setdefault(k, [0.0, 0.0])
+        by[k][0] += amt(r)
+        by[k][1] += qty(r)
+    return total, len(docs), by
+
+
+def msg_sales(c):
+    rows = sales_for(c)
+    total, n, by = summarize(rows)
+    lines = [f"💰 מכירות היום עד {now():%H:%M}", "",
+             f"סה\"כ: {money(total)} | {n} מסמכים", ""]
+    for k, (a, q) in sorted(by.items(), key=lambda kv: -kv[1][0]):
+        lines.append(f"• {k}: {money(a)} ({q:g} יח')")
+    neg = [r for r in rows if amt(r) < 0]
+    if neg:
+        lines += ["", f"↩️ החזרות/זיכויים: {len(neg)} שורות, {money(sum(amt(r) for r in neg))}"]
+    big = sorted([r for r in rows if amt(r) >= 500], key=lambda r: -amt(r))[:6]
+    if big:
+        lines += ["", "המכירות הגדולות:"] + [f"• {r['name'][:45]} — {money(amt(r))} ({r['hour']})" for r in big]
+    return "\n".join(lines)
+
+
+def msg_returns(c):
+    rows = [r for r in sales_for(c) if amt(r) < 0 or qty(r) < 0]
+    if not rows:
+        return f"↩️ אין החזרות או זיכויים היום (עד {now():%H:%M})."
+    lines = [f"↩️ החזרות וזיכויים היום — {len(rows)} שורות, {money(sum(amt(r) for r in rows))}", ""]
+    for r in rows:
+        lines.append(f"• {r['name'][:50]} × {abs(qty(r)):g} — {money(amt(r))} (שעה {r['hour']}, מסמך {r['doc']})")
+    return "\n".join(lines)
+
+
+def msg_general(c):
+    rows = [r for r in sales_for(c) if r["code"] == "כללי"]
+    if not rows:
+        return "🧾 אין היום מכירות על קוד \"כללי\"."
+    lines = [f"🧾 כלליים היום — {len(rows)} שורות, {money(sum(amt(r) for r in rows))}", ""]
+    for r in rows:
+        lines.append(f"• {r['name'][:50]} × {qty(r):g} — {money(amt(r))} ({r['hour']}, מסמך {r['doc']})")
+    lines += ["", "✏️ עלויות:", GENERAL_COSTS_URL]
+    return "\n".join(lines)
+
+
+def msg_compare(c):
+    n = now()
+    hm = n.strftime("%H:%M")
+    today = sales_for(c)
+    last = sales_for(c, day=n.date() - dt.timedelta(days=7), until=hm)
+    t1, d1, b1 = summarize(today)
+    t0, d0, b0 = summarize(last)
+    diff = t1 - t0
+    pct = f" ({diff / t0 * 100:+.0f}%)" if t0 else ""
+    lines = [f"📊 היום עד {hm} מול אותו יום בשבוע שעבר עד אותה שעה", "",
+             f"היום: {money(t1)} | {d1} מסמכים",
+             f"לפני שבוע: {money(t0)} | {d0} מסמכים",
+             f"הפרש: {'+' if diff >= 0 else ''}{money(diff)}{pct}", ""]
+    for k in sorted(set(b1) | set(b0), key=lambda k: -(b1.get(k, [0])[0])):
+        a1, a0 = b1.get(k, [0, 0])[0], b0.get(k, [0, 0])[0]
+        lines.append(f"• {k}: {money(a1)} מול {money(a0)}")
+    return "\n".join(lines)
+
+
+def msg_devices(c):
+    rows = sales_for(c)
+    devs = device_sales(rows)
+    if not devs:
+        return f"📱 לא נמכרו מכשירים היום (עד {now():%H:%M})."
+    texts, _ = open_invoice_pdfs(c, [r["doc"] for r in devs])
+    lines = [f"📱 מכשירים שנמכרו היום — {len(devs)}", ""]
+    for i, r in enumerate(devs, 1):
+        txt = texts.get(r["doc"], "")
+        notes = invoice_notes_text(txt) if txt and not txt.startswith("ERROR") else ""
+        note = device_note(notes, r)
+        ok = bool(IMEI_RE.findall(note) or SERIAL_RE.findall(note))
+        heb = re.findall(r"[\u0590-\u05FF]{2,}", note)
+        mark = "✅ יש IMEI" if ok else "🚨 חסר IMEI/סידורי"
+        warr = "" if heb else " | ⚠️ חסר שם נותן אחריות"
+        nm = re.sub(r"\d{12,14}", "", r["name"]).replace("מכשירים", "").strip()
+        lines.append(f"{i}. {nm[:40]} — {money(amt(r))} ({r['hour']}, מסמך {r['doc']})")
+        lines.append(f"   {mark}{warr if ok else ''}")
+    return "\n".join(lines)
+
+
+def msg_staff(c):
+    res = run_steps(c, RECIPES["attendance"])
+    lines_in = next((x.get("rows", []) for x in res if x.get("pdf") == "attendance"), [])
+    if not lines_in:
+        return "👥 עוד אין היום כניסות בשעון הנוכחות."
+    out = [f"👥 נוכחות היום (עד {now():%H:%M})", ""]
+    for l in lines_in:
+        l = re.sub(r"(?<!\d)\d{7,9}(?!\d)", "", l)  # never show ID numbers
+        l = re.sub(r"\s{2,}", "  ", l).strip()
+        if l:
+            out.append("• " + l[:120])
+    out += ["", "מי שיש לו כניסה בלי יציאה — עדיין בעבודה (או שכח לצאת)."]
+    return "\n".join(out[:40])
+
+
+def items_search(c, q):
+    run_steps(c, [{"home": 1}, {"menu": "פריטים"}, {"tab": "רשימת פריטים"}, {"wait": 2},
+                  {"type": "input[placeholder='קלט סינון']", "text": q, "enter": True}, {"wait": 3}])
+    rows = c.page.evaluate("""() => [...document.querySelectorAll('tbody tr.ant-table-row')]
+        .map(tr => [...tr.querySelectorAll('td')].map(td => td.innerText.trim()))""")
+    out = []
+    for t in rows[:10]:
+        if len(t) < 5:
+            continue
+        def num(s):
+            s = re.sub(r"[^\d.\-]", "", s or "")
+            try:
+                return float(s)
+            except ValueError:
+                return None
+        out.append({"code": t[0], "barcode": t[1], "name": t[2], "price": num(t[3]), "cost": num(t[4])})
+    return out
+
+
+def stock_now(c):
+    res = run_steps(c, RECIPES["stock"])
+    return next((x.get("rows", []) for x in res if x.get("pdf") == "stock"), [])
+
+
+def msg_search(c, q, with_cost=True):
+    items = items_search(c, q)
+    if not items:
+        return f"🔎 לא מצאתי בקופה מוצר שמתאים ל\"{q}\". נסה מילה אחרת או ברקוד."
+    stock = stock_now(c)
+    st = {}
+    for s in stock:
+        st[s["code"]] = s["qty"]
+        st[s["barcode"]] = s["qty"]
+    title = "🔎 מחיר עלות" if with_cost else "📦 מלאי"
+    lines = [f"{title} — \"{q}\" ({len(items)} תוצאות)", ""]
+    for it in items:
+        q_ = st.get(it["code"], st.get(it["barcode"]))
+        stock_txt = f"במלאי: {q_:g}" if q_ is not None else "במלאי: 0 / לא מופיע"
+        lines.append(f"• {it['name']}")
+        if with_cost and it["cost"] is not None:
+            inc = it["cost"] * 1.18
+            prof = (it["price"] or 0) - inc
+            lines.append(f"   מכירה {money(it['price'] or 0)} | עלות {it['cost']:,.2f} לפני מע\"מ ({inc:,.0f} כולל) | רווח ~{money(prof)}")
+        elif with_cost:
+            lines.append(f"   מכירה {money(it['price'] or 0)} | עלות לא רשומה")
+        lines.append(f"   {stock_txt} | ברקוד {it['barcode']}")
+    return "\n".join(lines)
+
+
+def msg_low(c):
+    try:
+        th = json.load(open(THRESH_FILE))
+    except Exception:
+        th = []
+    if not th:
+        return "⚠️ עוד לא נטענו ספי מלאי לבוט. הם יתעדכנו בדוח הבוקר הקרוב."
+    stock = stock_now(c)
+    st = {}
+    for s in stock:
+        st[s["code"]] = s["qty"]
+        st[s["barcode"]] = s["qty"]
+    low = []
+    for t in th:
+        n = t.get("t")
+        if n is None or n == "":
+            continue
+        n = float(n)
+        q_ = st.get(str(t.get("c")), st.get(str(t.get("b")), 0.0))
+        limit = 1 if n <= 1 else n
+        if q_ < limit:
+            low.append((t.get("s") or "ללא ספק", t.get("n"), q_, n))
+    if not low:
+        return f"⚠️ אין כרגע מוצרים מתחת לסף ({now():%H:%M})."
+    low.sort()
+    lines = [f"⚠️ מתחת לסף עכשיו — {len(low)} מוצרים", ""]
+    cur = None
+    for s, n, q_, t in low:
+        if s != cur:
+            lines.append(f"— {s} —")
+            cur = s
+        lines.append(f"• {n}: יש {q_:g}, סף {t:g}")
+    return "\n".join(lines)
+
+
+# -- repairs ---------------------------------------------------------------
+def repairs_list(c):
+    run_steps(c, [{"home": 1}, {"menu": "מסמכים"}, {"tab": "מודול תיקונים"}, {"wait": 4}])
+    rows = c.page.evaluate("""() => [...document.querySelectorAll('tbody tr.ant-table-row')]
+        .map(tr => [tr.getAttribute('data-row-key'), ...[...tr.querySelectorAll('td')].map(td => td.innerText.trim())])""")
+    out = {}
+    for r in rows:
+        if len(r) < 8 or not r[0]:
+            continue
+        out[r[0]] = {"customer": r[3], "opened": r[4], "due": r[5], "status_time": r[6], "status": r[7]}
+    return out
+
+
+def _val(text, label):
+    for line in text.splitlines():
+        if label in line:
+            before = line.split(label)[0]
+            parts = [p for p in re.split(r"\s{2,}", before.strip()) if p.strip()]
+            if parts:
+                return parts[-1].strip()
+    return ""
+
+
+def repair_details(c, num):
+    p = c.page
+    p.evaluate("() => document.querySelectorAll('iframe').forEach(f => { if ((f.src||'').startsWith('blob:')) f.removeAttribute('src'); })")
+    loc = p.locator(f"tr[data-row-key='{num}'] .anticon-file-pdf")
+    if loc.count() == 0:
+        return {}
+    loc.first.click()
+    time.sleep(1.5)
+    try:
+        t = DIR_MARKS.sub("", c.pdf_text(wait=25))
+    finally:
+        p.keyboard.press("Escape")
+        time.sleep(1)
+    lines = t.splitlines()
+    fault = ""
+    for i, l in enumerate(lines):
+        if "תיאור תקלה" in l:
+            fault = " ".join(x.strip() for x in lines[i + 1:i + 4] if x.strip() and "אחריות" not in x)
+            break
+    # the device passcode and lock pattern are deliberately never read or sent
+    return {"phone": _val(t, "טלפון:"), "employee": _val(t, "עובד:"),
+            "model": _val(t, "דגם מכשיר:"), "price": _val(t, "מחיר:"), "fault": fault[:200]}
+
+
+def repair_msg(num, r, d):
+    price = d.get("price") or ""
+    price_txt = f"{price} ₪" if price and price not in ("0",) else "לא נרשם מחיר"
+    return "\n".join([f"🔧 תיקון חדש נכנס — מס' {num}", "",
+                      f"לקוח: {r['customer']}" + (f" | {d.get('phone')}" if d.get("phone") else ""),
+                      f"דגם: {d.get('model') or '—'}",
+                      f"תקלה: {d.get('fault') or '—'}",
+                      f"מחיר שסוכם: {price_txt}",
+                      f"פתח: {d.get('employee') or '—'} | {r['opened'][11:16]}",
+                      f"סטטוס: {r['status']}"])
+
+
+def watch_repairs(c):
+    cur = repairs_list(c)
+    try:
+        prev = json.load(open(REPAIRS_FILE))
+    except Exception:
+        prev = None
+    if prev is None:  # first run: remember what is open, do not flood
+        json.dump(cur, open(REPAIRS_FILE, "w"), ensure_ascii=False)
+        publish("repairs", len(cur), {"open": cur})
+        return
+    for num, r in cur.items():
+        if num not in prev:
+            try:
+                d = repair_details(c, num)
+            except Exception as e:
+                log(f"repair pdf {num}: {e}")
+                d = {}
+            r["details"] = d
+            tg_send(repair_msg(num, r, d))
+        elif prev[num].get("status") != r["status"]:
+            r["details"] = prev[num].get("details", {})
+            tg_send(f"🔄 תיקון {num} ({r['customer']}) — סטטוס חדש: {r['status']}")
+        else:
+            r["details"] = prev[num].get("details", {})
+    for num, r in prev.items():
+        if num not in cur:
+            d = r.get("details") or {}
+            tg_send(f"✅ תיקון {num} נסגר — {r.get('customer')}" +
+                    (f" | {d.get('model')}" if d.get("model") else "") +
+                    (f" | {d.get('price')} ₪" if d.get("price") and d.get("price") != "0" else ""))
+    json.dump(cur, open(REPAIRS_FILE, "w"), ensure_ascii=False)
+    publish("repairs", len(cur), {"open": cur})
+    n = now()
+    end_slot = (n.weekday() == 4 and n.hour * 60 + n.minute >= 14 * 60 + 20) or \
+               (n.weekday() != 4 and n.hour * 60 + n.minute >= 19 * 60 + 40)
+    tag = f"/data/repairs_eod_{n.date()}"
+    if end_slot and not os.path.exists(tag):
+        open(tag, "w").close()
+        tg_send(msg_lab_open(cur, title="🌙 תיקונים שנשארו פתוחים למחר"))
+
+
+def msg_lab_open(cur, title="🔧 תיקונים פתוחים"):
+    if not cur:
+        return f"{title}: אין 👍"
+    by = {}
+    for num, r in cur.items():
+        by.setdefault(r["status"], []).append((num, r))
+    lines = [f"{title} — {len(cur)}", ""]
+    for st, items in by.items():
+        lines.append(f"— {st} ({len(items)}) —")
+        for num, r in sorted(items, key=lambda x: x[1]["opened"]):
+            d = r.get("details") or {}
+            extra = " | ".join(x for x in [d.get("model"), (d.get("price") + " ₪") if d.get("price") and d.get("price") != "0" else ""] if x)
+            lines.append(f"• {num} {r['customer']} — נפתח {r['opened'][:10]}" + (f" | {extra}" if extra else ""))
+    lines += ["", "גיליון עלויות המעבדה:", LAB_SHEET_URL]
+    return "\n".join(lines)
+
+
+def msg_lab(c):
+    cur = repairs_list(c)
+    try:
+        prev = json.load(open(REPAIRS_FILE))
+        for k in cur:
+            cur[k]["details"] = prev.get(k, {}).get("details", {})
+    except Exception:
+        pass
+    today = [r for r in sales_for(c) if r["code"] == "999"]
+    lines = [msg_lab_open(cur)]
+    if today:
+        lines += ["", f"💳 תיקונים ששולמו היום: {len(today)} — {money(sum(amt(r) for r in today))}"]
+        lines += [f"• {r['name'][:40]} — {money(amt(r))} ({r['hour']})" for r in today]
+    return "\n".join(lines)
+
+
+def watch_all(c):
+    try:
+        watch_general(c)
+    except Exception:
+        log(traceback.format_exc())
+    watch_repairs(c)
+
+
+BOT_COMMANDS = {B_SALES: msg_sales, B_RETURNS: msg_returns, B_DEVICES: msg_devices,
+                B_LAB: msg_lab, B_GENERAL: msg_general, B_STAFF: msg_staff,
+                B_COMPARE: msg_compare, B_LOW: msg_low}
+
+
+def bot_job(c, job):
+    cmd = job.get("cmd")
+    try:
+        if cmd == "search":
+            text = msg_search(c, job.get("q", ""), with_cost=job.get("cost", True))
+        else:
+            text = BOT_COMMANDS[cmd](c)
+    except Exception as e:
+        log(traceback.format_exc())
+        text = f"😕 לא הצלחתי להביא את הנתון מהקופה ({str(e)[:120]}). נסה שוב עוד דקה."
+    tg_send(text, keyboard=True)
+
+
+def tg_menu():
+    tg_send("📋 התפריט של רנלי — לחץ על כפתור.\nכדי לחפש מוצר אפשר גם פשוט לכתוב את השם או הברקוד.", keyboard=True)
+
+
+def bot_loop():
+    """Long-poll the Renly bot. Only Ran's chat is answered."""
+    pending = None  # "cost" / "stock" after a search button
+    while True:
+        conf = tg_conf()
+        if not conf.get("token"):
+            time.sleep(30)
+            continue
+        try:
+            off = json.load(open(OFFSET_FILE)).get("offset", 0)
+        except Exception:
+            off = 0
+        try:
+            r = requests.get(f"https://api.telegram.org/bot{conf['token']}/getUpdates",
+                             params={"offset": off, "timeout": 50, "allowed_updates": '["message"]'}, timeout=65)
+            ups = r.json().get("result", []) if r.ok else []
+            if not r.ok:
+                log(f"telegram getUpdates {r.status_code}")
+                time.sleep(20)
+        except Exception as e:
+            log(f"telegram poll: {e}")
+            time.sleep(10)
+            continue
+        for u in ups:
+            off = u["update_id"] + 1
+            json.dump({"offset": off}, open(OFFSET_FILE, "w"))
+            m = u.get("message") or {}
+            if str(m.get("chat", {}).get("id")) != str(conf.get("chat_id")):
+                continue
+            text = (m.get("text") or "").strip()
+            if not text:
+                continue
+            busy = "" if jobs.empty() else " (יש עבודה אחת לפניי, זה ייקח קצת יותר)"
+            if text in ("/start", "תפריט", "/menu"):
+                tg_menu()
+            elif text == B_ALERTS:
+                tg_send(ALERTS_TEXT, keyboard=True)
+            elif text in (B_COST, B_STOCK):
+                pending = "cost" if text == B_COST else "stock"
+                tg_send("✍️ כתוב שם מוצר או ברקוד:")
+            elif text in BOT_COMMANDS:
+                pending = None
+                tg_send(f"⏳ בודק בקופה{busy}…")
+                jobs.put({"job": "bot", "cmd": text})
+            else:
+                tg_send(f"⏳ מחפש \"{text}\" בקופה{busy}…")
+                jobs.put({"job": "bot", "cmd": "search", "q": text, "cost": pending != "stock"})
+                pending = None
 
 
 def main():
@@ -786,6 +1284,7 @@ def main():
     threading.Thread(target=stdin_loop, daemon=True).start()
     # reports are driven by the cloud scheduled tasks (stdin jobs); only the "כללי" watch runs here
     threading.Thread(target=watch_loop, daemon=True).start()
+    threading.Thread(target=bot_loop, daemon=True).start()
     while True:
         job = jobs.get()
         try:
