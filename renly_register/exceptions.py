@@ -103,6 +103,78 @@ def parse_copies(text):
     return rows
 
 
+def parse_pages(texts):
+    """Parse several scraped pages of 'העתקי מסמך' and merge them, de-duping by
+    document number (the same doc can reappear across page boundaries). Keeps the
+    scrape order (newest first)."""
+    seen, rows = set(), []
+    for t in texts:
+        for r in parse_copies(t):
+            key = r["doc"] or (r["date"], r["hour"], r["type"], round(r["amount"], 2))
+            if key in seen:
+                continue
+            seen.add(key)
+            rows.append(r)
+    return rows
+
+
+def _dkey(d):
+    """Sort key for a dd/mm/yyyy date string -> yyyymmdd int."""
+    try:
+        return int(d[6:10] + d[3:5] + d[0:2])
+    except (ValueError, IndexError):
+        return 0
+
+
+def rows_on(rows, date):
+    return [r for r in rows if r["date"] == date]
+
+
+def latest_business_date(rows):
+    """Most recent date that actually has documents (skips closed days)."""
+    dates = {r["date"] for r in rows if r["date"]}
+    return max(dates, key=_dkey) if dates else None
+
+
+def report_text(result, date, title="דוח קופה"):
+    """Build the Hebrew Telegram daily report from a detect_exceptions() result."""
+    emp = result["by_employee"]
+    flags = result["flags"]
+    lines = [f"📊 {title} — {date}", ""]
+    if not emp or all(s["sales"] == 0 and s["refunds"] == 0 for s in emp.values()):
+        lines.append("אין תנועות קופה ליום הזה.")
+        return "\n".join(lines)
+    # per-employee summary
+    for e, s in sorted(emp.items(), key=lambda kv: -kv[1]["sales_sum"]):
+        if s["sales"] == 0 and s["refunds"] == 0 and s["cash_out"] == 0:
+            continue
+        part = f"👤 {e}: {s['sales']} מכירות (₪{s['sales_sum']:,.0f})"
+        if s["refunds"]:
+            word = "זיכוי" if s["refunds"] == 1 else "זיכויים"
+            part += f", {s['refunds']} {word} (₪{s['refunds_sum']:,.0f}, {s['refund_rate']}%)"
+        if s["cash_out"]:
+            word = "הוצאת מזומן" if s["cash_out"] == 1 else "הוצאות מזומן"
+            part += f", {s['cash_out']} {word}"
+        if s["voids"]:
+            word = "ביטול" if s["voids"] == 1 else "ביטולים"
+            part += f", {s['voids']} {word}"
+        lines.append(part)
+    lines.append("")
+    # flags to verify on video
+    if flags:
+        word = "אירוע לבדיקה בוידאו" if len(flags) == 1 else "אירועים לבדיקה בוידאו"
+        lines.append(f"🔎 {len(flags)} {word}:")
+        for f in flags:
+            icon = {"refund": "↩️", "cash_out": "💸", "void": "✖️"}.get(f["kind"], "•")
+            lines.append(f"{icon} {f['when']} — ₪{f['amount']:,.0f} — {f['employee']} (מסמך {f['doc']})")
+    else:
+        lines.append("✅ אין זיכויים/ביטולים/הוצאות מזומן לבדיקה היום.")
+    # outlier warning
+    if result.get("outliers"):
+        lines += ["", "⚠️ שיעור זיכויים חריג (גבוה מהממוצע): " + ", ".join(result["outliers"])]
+    return "\n".join(lines)
+
+
 def detect_exceptions(rows, today=None):
     """Per-employee tallies + a flagged list of document-level exceptions.
 
@@ -150,8 +222,10 @@ def detect_exceptions(rows, today=None):
     # outlier: employees whose refund rate is well above the shop average
     rates = [s["refund_rate"] for s in emp.values() if s["sales"] >= 5]
     avg = sum(rates) / len(rates) if rates else 0.0
+    # an outlier needs enough refunds to be meaningful (a single refund never flags)
     outliers = [e for e, s in emp.items()
-                if s["sales"] >= 5 and s["refund_rate"] >= max(avg * 2, 5)]
+                if s["sales"] >= 5 and s["refunds"] >= 3
+                and s["refund_rate"] >= max(avg * 2, 5)]
     return {"by_employee": emp, "flags": flags,
             "avg_refund_rate": round(avg, 1), "outliers": outliers,
             "flag_count": len(flags)}
