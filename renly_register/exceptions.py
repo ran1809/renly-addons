@@ -136,7 +136,53 @@ def latest_business_date(rows):
     return max(dates, key=_dkey) if dates else None
 
 
-def report_text(result, date, title="דוח קופה"):
+def parse_receipts(text):
+    """Parse the 'תקבולים - יומי' (daily receipts) report into totals per payment
+    type. Reads the 'סיכום לפי סוג תקבול' summary rows: <count>.00  <amount>.00  <type>."""
+    t = _DIR.sub("", text)
+    out = {"cash": 0.0, "cash_count": 0, "credit": 0.0, "check": 0.0, "total": 0.0}
+    for m in re.finditer(r"(\d[\d,]*\.\d{2})\s+(\d[\d,]*\.\d{2})\s+(מזומן|כרטיס אשראי|שקים|צ'קים|סה\"כ)", t):
+        count, amount, typ = _amount(m.group(1)), _amount(m.group(2)), m.group(3)
+        if typ == "מזומן":
+            out["cash"], out["cash_count"] = amount, int(count)
+        elif "אשראי" in typ:
+            out["credit"] = amount
+        elif typ in ("שקים", "צ'קים"):
+            out["check"] = amount
+        elif "סה" in typ:
+            out["total"] = amount
+    return out
+
+
+def cash_reconciliation(rows, receipts):
+    """Expected cash in the drawer at close =
+       opening float (הכנסת כסף) + cash sales − cash refunds (החזרת כסף) − cash-out (הוצאת כסף).
+    Catches a till that comes up short. It does NOT catch an unrecorded cash sale that
+    was pocketed (the books still balance) — that is the magnet/inventory layer's job."""
+    float_in = round(sum(r["amount"] for r in rows if r["kind"] == "cash_in"), 2)
+    cash_out = round(sum(abs(r["amount"]) for r in rows if r["kind"] == "cash_out"), 2)
+    cash_refunds = round(sum(abs(r["amount"]) for r in rows if r["type"] == "החזרת כסף"), 2)
+    cash_sales = round(receipts.get("cash", 0.0), 2)
+    expected = round(float_in + cash_sales - cash_refunds - cash_out, 2)
+    return {"expected": expected, "float": float_in, "cash_sales": cash_sales,
+            "cash_count": receipts.get("cash_count", 0),
+            "cash_refunds": cash_refunds, "cash_out": cash_out}
+
+
+def cash_lines(rec):
+    """Hebrew lines describing the expected cash in the drawer."""
+    parts = [f"פתיחה ₪{rec['float']:,.0f}", f"מזומן ₪{rec['cash_sales']:,.0f}"]
+    extra = []
+    if rec["cash_refunds"]:
+        extra.append(f"החזרים ₪{rec['cash_refunds']:,.0f}")
+    if rec["cash_out"]:
+        extra.append(f"הוצאות ₪{rec['cash_out']:,.0f}")
+    formula = " + ".join(parts) + ("" if not extra else " − " + " − ".join(extra))
+    return [f"💵 צפי מזומן בקופה: ₪{rec['expected']:,.0f}", f"   ({formula})",
+            "   השווה לספירה בפועל — פער שלילי = חוסר בקופה."]
+
+
+def report_text(result, date, title="דוח קופה", receipts_text=None, rows=None):
     """Build the Hebrew Telegram daily report from a detect_exceptions() result."""
     emp = result["by_employee"]
     flags = result["flags"]
@@ -179,6 +225,10 @@ def report_text(result, date, title="דוח קופה"):
     # outlier warning
     if result.get("outliers"):
         lines += ["", "⚠️ שיעור זיכויים חריג (גבוה מהממוצע): " + ", ".join(result["outliers"])]
+    # expected cash in the drawer (needs the daily receipts report + the day's rows)
+    if receipts_text is not None and rows is not None:
+        rec = cash_reconciliation(rows, parse_receipts(receipts_text))
+        lines += [""] + cash_lines(rec)
     return "\n".join(lines)
 
 
