@@ -169,10 +169,38 @@ def report_text(result, date, title="דוח קופה"):
             lines.append(f"{icon} {f['when']} — ₪{f['amount']:,.0f} — {f['employee']} (מסמך {f['doc']})")
     else:
         lines.append("✅ אין זיכויים/ביטולים/הוצאות מזומן לבדיקה היום.")
+    # missing document numbers (deleted invoices)
+    gaps = result.get("gaps") or []
+    if gaps:
+        total_missing = sum(len(g["missing"]) for g in gaps)
+        lines += ["", f"🚨 {total_missing} מסמכי מכירה חסרים ברצף (ייתכן שבוטלו/נמחקו):"]
+        for g in gaps:
+            lines.append(f"• חסר {', '.join(g['missing'])} (בין {g['after']} ל-{g['before']}, {g['when']})")
     # outlier warning
     if result.get("outliers"):
         lines += ["", "⚠️ שיעור זיכויים חריג (גבוה מהממוצע): " + ", ".join(result["outliers"])]
     return "\n".join(lines)
+
+
+def detect_sequence_gaps(rows, max_gap=20):
+    """Missing document numbers in the sale-invoice series = a document that was
+    created and then DELETED (a classic theft method: ring a sale, pocket the cash,
+    delete the invoice). We only look inside a contiguous pulled range, so a gap
+    larger than `max_gap` is treated as a page boundary (not pulled), not a deletion."""
+    sales = [r for r in rows if r["kind"] == "sale" and r["doc"].isdigit()]
+    by_series, gaps = {}, []
+    for r in sales:                      # group by number length (each series its own length)
+        by_series.setdefault(len(r["doc"]), []).append(r)
+    for items in by_series.values():
+        items = sorted(items, key=lambda r: int(r["doc"]))
+        for a, b in zip(items, items[1:]):
+            na, nb = int(a["doc"]), int(b["doc"])
+            if 1 < nb - na <= max_gap:
+                gaps.append({"missing": [str(m) for m in range(na + 1, nb)],
+                             "after": a["doc"], "before": b["doc"],
+                             "when": f"{a['date']} {a['hour']}–{b['hour']}",
+                             "employee": b["employee"] or a["employee"]})
+    return gaps
 
 
 def detect_exceptions(rows, today=None):
@@ -226,7 +254,8 @@ def detect_exceptions(rows, today=None):
     outliers = [e for e, s in emp.items()
                 if s["sales"] >= 5 and s["refunds"] >= 3
                 and s["refund_rate"] >= max(avg * 2, 5)]
-    return {"by_employee": emp, "flags": flags,
+    gaps = detect_sequence_gaps(rows)
+    return {"by_employee": emp, "flags": flags, "gaps": gaps,
             "avg_refund_rate": round(avg, 1), "outliers": outliers,
             "flag_count": len(flags)}
 
