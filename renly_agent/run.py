@@ -479,7 +479,8 @@ def do_job(job):
         status("idle", name)
         return
     if name == "set_thresholds":
-        json.dump(job.get("items", []), open(THRESH_FILE, "w"), ensure_ascii=False)
+        items = [dict(zip(("c", "b", "t", "s", "n"), x)) if isinstance(x, list) else x for x in job.get("items", [])]
+        json.dump(items, open(THRESH_FILE, "w"), ensure_ascii=False)
         status(f"thresholds: {len(job.get('items', []))}", name)
         return
     if name == "menu":
@@ -1038,10 +1039,11 @@ def msg_low(c):
     if not th:
         return "⚠️ עוד לא נטענו ספי מלאי לבוט. הם יתעדכנו בדוח הבוקר הקרוב."
     stock = stock_now(c)
-    st = {}
+    st, nm = {}, {}
     for s in stock:
         st[s["code"]] = s["qty"]
         st[s["barcode"]] = s["qty"]
+        nm[s["code"]] = s["text"]
     low = []
     for t in th:
         n = t.get("t")
@@ -1051,7 +1053,9 @@ def msg_low(c):
         q_ = st.get(str(t.get("c")), st.get(str(t.get("b")), 0.0))
         limit = 1 if n <= 1 else n
         if q_ < limit:
-            low.append((t.get("s") or "ללא ספק", t.get("n"), q_, n))
+            name = t.get("n") or nm.get(str(t.get("c"))) or str(t.get("c"))
+            name = re.sub(r"\d{12,14}", "", name).strip()[:45]
+            low.append((t.get("s") or "ללא ספק", name, q_, n))
     if not low:
         return f"⚠️ אין כרגע מוצרים מתחת לסף ({now():%H:%M})."
     low.sort()
