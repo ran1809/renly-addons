@@ -483,6 +483,16 @@ def do_job(job):
         json.dump(items, open(THRESH_FILE, "w"), ensure_ascii=False)
         status(f"thresholds: {len(job.get('items', []))}", name)
         return
+    if name == "hide_repairs":
+        nums = job.get("nums")
+        if nums is None:
+            try:
+                nums = list(json.load(open(REPAIRS_FILE)).keys())
+            except Exception:
+                nums = []
+        h = hide_repairs(nums)
+        status(f"hidden repairs: {len(h)}", name)
+        return
     if name == "menu":
         tg_menu()
         status("idle", name)
@@ -599,7 +609,7 @@ def tg_conf():
         return {}
 
 
-def tg_send(text, keyboard=False):
+def tg_send(text, keyboard=False, inline=None):
     c = tg_conf()
     if not c.get("token") or not c.get("chat_id"):
         log("telegram not configured")
@@ -608,7 +618,9 @@ def tg_send(text, keyboard=False):
     parts = [text[i:i + 3900] for i in range(0, len(text), 3900)] or [""]
     for part in parts:
         data = {"chat_id": c["chat_id"], "text": part, "disable_web_page_preview": "true"}
-        if keyboard:
+        if inline and part is parts[-1]:
+            data["reply_markup"] = json.dumps(inline, ensure_ascii=False)
+        elif keyboard:
             data["reply_markup"] = json.dumps(MENU_KEYBOARD, ensure_ascii=False)
         r = requests.post(f"https://api.telegram.org/bot{c['token']}/sendMessage", data=data, timeout=20)
         log(f"telegram send: {r.status_code}")
@@ -802,6 +814,35 @@ def watch_loop():
 THRESH_FILE = "/data/thresholds.json"
 REPAIRS_FILE = "/data/repairs_state.json"
 OFFSET_FILE = "/data/tg_offset.json"
+HIDDEN_FILE = "/data/repairs_hidden.json"
+
+
+def hidden_repairs():
+    try:
+        return set(json.load(open(HIDDEN_FILE)))
+    except Exception:
+        return set()
+
+
+def hide_repairs(nums):
+    h = hidden_repairs() | {str(n) for n in nums}
+    json.dump(sorted(h), open(HIDDEN_FILE, "w"))
+    return h
+
+
+def tg_api(method, **data):
+    c = tg_conf()
+    if not c.get("token"):
+        return None
+    try:
+        return requests.post(f"https://api.telegram.org/bot{c['token']}/{method}", data=data, timeout=20)
+    except Exception as e:
+        log(f"telegram {method}: {e}")
+
+
+def close_kb(nums):
+    rows = [[{"text": f"✅ סגור {n}", "callback_data": f"hide:{n}"}] for n in nums[:20]]
+    return {"inline_keyboard": rows}
 LAB_SHEET_URL = "https://docs.google.com/spreadsheets/d/1lnGWb5TCu5z8UNLYaGp5Fxb8dWQwgGztUlDBKd0fmf8/edit"
 
 B_SALES = "💰 מכירות עד עכשיו"
@@ -826,6 +867,8 @@ ALERTS_TEXT = """🔔 התראות מיידיות שנשלחות אליך (כל 
 3. 🔄 תיקון שינה סטטוס (למשל "ממתין להפקת חשבונית").
 4. ✅ תיקון נסגר (יצא מהמודול).
 5. 🌙 בסוף היום — רשימת התיקונים שעדיין פתוחים למחר.
+
+כדי לסגור תיקון מהרשימות שלי: כפתור "✅ סגור" מתחת להודעה, או לכתוב: סגור 101201894
 
 בנוסף, הדוחות הקבועים: בוקר, צהריים, ערב, שישי, שבועי וחודשי."""
 
@@ -1138,7 +1181,11 @@ def watch_repairs(c):
         json.dump(cur, open(REPAIRS_FILE, "w"), ensure_ascii=False)
         publish("repairs", len(cur), {"open": cur})
         return
+    hid = hidden_repairs()
     for num, r in cur.items():
+        if num in hid:
+            r["details"] = prev.get(num, {}).get("details", {})
+            continue
         if num not in prev:
             try:
                 d = repair_details(c, num)
@@ -1146,14 +1193,14 @@ def watch_repairs(c):
                 log(f"repair pdf {num}: {e}")
                 d = {}
             r["details"] = d
-            tg_send(repair_msg(num, r, d))
+            tg_send(repair_msg(num, r, d), inline=close_kb([num]))
         elif prev[num].get("status") != r["status"]:
             r["details"] = prev[num].get("details", {})
             tg_send(f"🔄 תיקון {num} ({r['customer']}) — סטטוס חדש: {r['status']}")
         else:
             r["details"] = prev[num].get("details", {})
     for num, r in prev.items():
-        if num not in cur:
+        if num not in cur and num not in hid:
             d = r.get("details") or {}
             tg_send(f"✅ תיקון {num} נסגר — {r.get('customer')}" +
                     (f" | {d.get('model')}" if d.get("model") else "") +
@@ -1166,7 +1213,8 @@ def watch_repairs(c):
     tag = f"/data/repairs_eod_{n.date()}"
     if end_slot and not os.path.exists(tag):
         open(tag, "w").close()
-        tg_send(msg_lab_open(cur, title="🌙 תיקונים שנשארו פתוחים למחר"))
+        vis = {k: v for k, v in cur.items() if k not in hid}
+        tg_send(msg_lab_open(vis, title="🌙 תיקונים שנשארו פתוחים למחר"), inline=close_kb(sorted(vis)) if vis else None)
 
 
 def msg_lab_open(cur, title="🔧 תיקונים פתוחים"):
@@ -1194,12 +1242,14 @@ def msg_lab(c):
             cur[k]["details"] = prev.get(k, {}).get("details", {})
     except Exception:
         pass
+    hid = hidden_repairs()
+    cur = {k: v for k, v in cur.items() if k not in hid}
     today = [r for r in sales_for(c) if r["code"] == "999"]
     lines = [msg_lab_open(cur)]
     if today:
         lines += ["", f"💳 תיקונים ששולמו היום: {len(today)} — {money(sum(amt(r) for r in today))}"]
         lines += [f"• {r['name'][:40]} — {money(amt(r))} ({r['hour']})" for r in today]
-    return "\n".join(lines)
+    return "\n".join(lines), (close_kb(sorted(cur)) if cur else None)
 
 
 def watch_all(c):
@@ -1225,7 +1275,10 @@ def bot_job(c, job):
     except Exception as e:
         log(traceback.format_exc())
         text = f"😕 לא הצלחתי להביא את הנתון מהקופה ({str(e)[:120]}). נסה שוב עוד דקה."
-    tg_send(text, keyboard=True)
+    inline = None
+    if isinstance(text, tuple):
+        text, inline = text
+    tg_send(text, keyboard=inline is None, inline=inline)
 
 
 def tg_menu():
@@ -1246,7 +1299,7 @@ def bot_loop():
             off = 0
         try:
             r = requests.get(f"https://api.telegram.org/bot{conf['token']}/getUpdates",
-                             params={"offset": off, "timeout": 50, "allowed_updates": '["message"]'}, timeout=65)
+                             params={"offset": off, "timeout": 50, "allowed_updates": '["message","callback_query"]'}, timeout=65)
             ups = r.json().get("result", []) if r.ok else []
             if not r.ok:
                 log(f"telegram getUpdates {r.status_code}")
@@ -1258,6 +1311,17 @@ def bot_loop():
         for u in ups:
             off = u["update_id"] + 1
             json.dump({"offset": off}, open(OFFSET_FILE, "w"))
+            cq = u.get("callback_query")
+            if cq:
+                if str(cq.get("from", {}).get("id")) == str(conf.get("chat_id")) and \
+                        str(cq.get("data", "")).startswith("hide:"):
+                    num = cq["data"][5:]
+                    hide_repairs([num])
+                    tg_api("answerCallbackQuery", callback_query_id=cq["id"], text=f"תיקון {num} הוסר מהרשימה")
+                    tg_send(f"✅ תיקון {num} סומן כסגור — לא יופיע יותר ברשימות ובסיכום סוף היום.\n(בקופה עצמה הוא לא השתנה.)")
+                else:
+                    tg_api("answerCallbackQuery", callback_query_id=cq.get("id"))
+                continue
             m = u.get("message") or {}
             if str(m.get("chat", {}).get("id")) != str(conf.get("chat_id")):
                 continue
@@ -1265,7 +1329,11 @@ def bot_loop():
             if not text:
                 continue
             busy = "" if jobs.empty() else " (יש עבודה אחת לפניי, זה ייקח קצת יותר)"
-            if text in ("/start", "תפריט", "/menu"):
+            mclose = re.match(r"^\s*סגור\s+(\d{6,12})\s*$", text)
+            if mclose:
+                hide_repairs([mclose.group(1)])
+                tg_send(f"✅ תיקון {mclose.group(1)} סומן כסגור.", keyboard=True)
+            elif text in ("/start", "תפריט", "/menu"):
                 tg_menu()
             elif text == B_ALERTS:
                 tg_send(ALERTS_TEXT, keyboard=True)
