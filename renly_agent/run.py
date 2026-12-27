@@ -520,7 +520,7 @@ def do_job(job):
             elif name == "watch_general":
                 watch_general(c)
             elif name == "watch_credits":
-                watch_credits(c)
+                watch_credits(c, bool(job.get("test")), int(job.get("pages") or 3))
             elif name == "watch":
                 watch_all(c)
             elif name == "bot":
@@ -1369,10 +1369,11 @@ def doc_list_rows(c, max_pages=3):
     return out
 
 
-def watch_credits(c):
+def watch_credits(c, test=False, pages=3):
     """Alert once on every credit note / cancelled or negative document issued today."""
     today = now().strftime("%d/%m/%Y")
-    rows = [r for r in doc_list_rows(c) if r["date"].startswith(today)]
+    allrows = doc_list_rows(c, pages)
+    rows = allrows if test else [r for r in allrows if r["date"].startswith(today)]
 
     def neg(r):
         try:
@@ -1386,6 +1387,10 @@ def watch_credits(c):
         seen = set()
     seen = {k for k in seen if k.startswith(today)}
     new = [r for r in hits if f"{today}|{r['key']}" not in seen]
+    if test:
+        publish("credits_test", str(len(allrows)), {"types": sorted({r["type"] for r in allrows}),
+                "hits": hits[:20], "sample": allrows[:2]})
+        return
     if new:
         details = {}
         try:
