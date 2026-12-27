@@ -519,6 +519,8 @@ def do_job(job):
                 publish(job.get("sensor", "steps"), "ok", {"results": res})
             elif name == "watch_general":
                 watch_general(c)
+            elif name == "watch_credits":
+                watch_credits(c)
             elif name == "watch":
                 watch_all(c)
             elif name == "bot":
@@ -1340,9 +1342,83 @@ def msg_lab(c):
     return "\n".join(lines), (close_kb(sorted(cur)) if cur else None)
 
 
+CREDITS_SEEN_FILE = "/data/credits_seen.json"
+CREDIT_TYPE_RE = re.compile(r"זיכוי|ביטול|מבוטל|החזר")
+
+
+def doc_list_rows(c, max_pages=3):
+    """Read-only: rows of העתקי מסמך (newest first) as dicts."""
+    p = c.page
+    c.home()
+    c.menu("מסמכים")
+    c.tab("העתקי מסמך")
+    time.sleep(4)
+    out = []
+    for _ in range(max_pages):
+        for tr in p.locator("tr[data-row-key]").all():
+            cells = [x.strip() for x in tr.locator("td").all_inner_texts()]
+            if len(cells) < 10:
+                continue
+            out.append({"key": tr.get_attribute("data-row-key") or "", "date": cells[2], "card": cells[4],
+                        "type": cells[5], "doc": cells[6], "total": cells[8], "employee": cells[9]})
+        nxt = p.locator("li.ant-pagination-next:not(.ant-pagination-disabled)")
+        if nxt.count() == 0:
+            break
+        nxt.first.click()
+        time.sleep(2.5)
+    return out
+
+
+def watch_credits(c):
+    """Alert once on every credit note / cancelled or negative document issued today."""
+    today = now().strftime("%d/%m/%Y")
+    rows = [r for r in doc_list_rows(c) if r["date"].startswith(today)]
+
+    def neg(r):
+        try:
+            return float(r["total"].replace(",", "")) < 0
+        except ValueError:
+            return False
+    hits = [r for r in rows if CREDIT_TYPE_RE.search(r["type"]) or neg(r)]
+    try:
+        seen = set(json.load(open(CREDITS_SEEN_FILE)))
+    except Exception:
+        seen = set()
+    seen = {k for k in seen if k.startswith(today)}
+    new = [r for r in hits if f"{today}|{r['key']}" not in seen]
+    if new:
+        details = {}
+        try:
+            texts, _ = open_invoice_pdfs(c, [r["doc"] for r in new])
+            details = {d: invoice_details(t) for d, t in texts.items() if t and not t.startswith("ERROR")}
+        except Exception as e:
+            log(f"credits: invoice read failed: {e}")
+        lines = ["↩️ זיכוי / ביטול מסמך בקופה:", ""]
+        for i, r in enumerate(new, 1):
+            det = details.get(r["doc"], {})
+            hour = r["date"].split(" ")[-1]
+            lines.append(f"{i}. {r['type']} — {r['total']} ₪ (שעה {hour}, מסמך {r['doc']})")
+            item = det.get("item")
+            if item and item != "כללי":
+                lines.append(f"   📦 {item}")
+            if r.get("card") and r["card"] not in ("0", ""):
+                lines.append(f"   🧾 לקוח: {r['card']}")
+            lines.append(f"   👤 הפיק/ה: {r['employee'] or det.get('seller') or '—'}")
+            if det.get("note"):
+                lines.append(f"   📝 {det['note']}")
+        if tg_send("\n".join(lines)):
+            seen |= {f"{today}|{r['key']}" for r in new}
+            json.dump(sorted(seen), open(CREDITS_SEEN_FILE, "w"))
+    publish("credits_watch", now().strftime("%H:%M"), {"today": hits, "new": len(new)})
+
+
 def watch_all(c):
     try:
         watch_general(c)
+    except Exception:
+        log(traceback.format_exc())
+    try:
+        watch_credits(c)
     except Exception:
         log(traceback.format_exc())
     watch_repairs(c)
