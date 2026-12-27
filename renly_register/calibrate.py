@@ -35,10 +35,19 @@ TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
 MEDIA_DIR = os.environ.get("CAL_MEDIA_DIR", "/media/cal")
 AI_ENTITY = os.environ.get("AI_TASK_ENTITY", "ai_task.claude_ai_task")
 
-# payment window around the logged minute, and how densely to sample it
-WINDOW_BEFORE_S = int(os.environ.get("CAL_BEFORE_S", "45"))   # cash usually precedes the receipt
-WINDOW_AFTER_S = int(os.environ.get("CAL_AFTER_S", "20"))
-EVERY_S = int(os.environ.get("CAL_EVERY_S", "4"))             # a frame every 4s
+# payment window around the logged minute, and how densely to sample it.
+# Tunable from the add-on options (no rebuild needed) via cal_before/after/every.
+def _opt(key, default):
+    try:
+        v = json.load(open("/data/options.json", encoding="utf-8")).get(key)
+        return int(v) if v not in (None, "", 0) else default
+    except Exception:
+        return default
+
+WINDOW_BEFORE_S = _opt("cal_before", int(os.environ.get("CAL_BEFORE_S", "35")))
+WINDOW_AFTER_S = _opt("cal_after", int(os.environ.get("CAL_AFTER_S", "12")))
+EVERY_S = _opt("cal_every", int(os.environ.get("CAL_EVERY_S", "7")))  # a frame every 7s
+AI_TIMEOUT = _opt("cal_ai_timeout", 35)
 
 VISION_INSTRUCTIONS = (
     "This is a single frame from the register camera of a mobile-phone shop, "
@@ -132,7 +141,7 @@ def ai_cash_check(frame_path):
         headers={"Authorization": f"Bearer {TOKEN}",
                  "Content-Type": "application/json"},
         method="POST")
-    with urllib.request.urlopen(req, timeout=60) as r:
+    with urllib.request.urlopen(req, timeout=AI_TIMEOUT) as r:
         resp = json.load(r)
     return (resp.get("service_response") or {}).get("data", {})
 

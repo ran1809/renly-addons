@@ -1,5 +1,5 @@
 name: Renly Register Detector
-version: "1.0.7"
+version: "1.0.8"
 slug: renly_register
 description: >-
   Watches the shop register camera and reports cash-drawer and change-cabinet
@@ -35,6 +35,10 @@ options:
   calibrate: false
   run_calibration: false
   calibrate_transactions: ""
+  cal_before: 35
+  cal_after: 12
+  cal_every: 7
+  cal_ai_timeout: 35
   events_dir: "/share/renly_register"
   drawer_roi: "760,690,1180,1010"
   drawer_open_below: 95
@@ -56,6 +60,10 @@ schema:
   calibrate: bool
   run_calibration: bool
   calibrate_transactions: str
+  cal_before: int
+  cal_after: int
+  cal_every: int
+  cal_ai_timeout: int
   events_dir: str
   drawer_roi: str
   drawer_open_below: int
