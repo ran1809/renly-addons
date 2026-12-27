@@ -1370,52 +1370,57 @@ def doc_list_rows(c, max_pages=3):
 
 
 def watch_credits(c, test=False, pages=3):
-    """Alert once on every credit note / cancelled or negative document issued today."""
+    """Alert once on every credit note / cancelled or negative document issued today.
+    A cancelled invoice in CashOnTab is a "חשבונית מס זיכוי"; a cash refund adds a separate
+    "החזרת כסף" document, which is shown on the credit's line instead of as its own alert."""
     today = now().strftime("%d/%m/%Y")
     allrows = doc_list_rows(c, pages)
     rows = allrows if test else [r for r in allrows if r["date"].startswith(today)]
 
-    def neg(r):
+    def total(r):
         try:
-            return float(r["total"].replace(",", "")) < 0
+            return float(re.sub(r"[^\d.\-]", "", r["total"]) or 0)
         except ValueError:
-            return False
-    hits = [r for r in rows if CREDIT_TYPE_RE.search(r["type"]) or neg(r)]
+            return 0.0
+    cash_back = [r for r in rows if r["type"] == "החזרת כסף"]
+    skip = {"החזרת כסף", "הוצאת כסף", "הכנסת כסף", "הפרשי מלאי", "ספירת מלאי"}
+    hits = [r for r in rows if r["type"] not in skip and (CREDIT_TYPE_RE.search(r["type"]) or total(r) < 0)]
     try:
         seen = set(json.load(open(CREDITS_SEEN_FILE)))
     except Exception:
         seen = set()
     seen = {k for k in seen if k.startswith(today)}
-    new = [r for r in hits if f"{today}|{r['key']}" not in seen]
-    if test:
-        publish("credits_test", str(len(allrows)), {"types": sorted({r["type"] for r in allrows}),
-                "hits": hits[:20], "sample": allrows[:2]})
+    new = hits[:3] if test else [r for r in hits if f"{today}|{r['key']}" not in seen]
+    if not new:
+        publish("credits_watch", now().strftime("%H:%M"), {"today": hits, "new": 0})
         return
-    if new:
-        details = {}
-        try:
-            texts, _ = open_invoice_pdfs(c, [r["doc"] for r in new])
-            details = {d: invoice_details(t) for d, t in texts.items() if t and not t.startswith("ERROR")}
-        except Exception as e:
-            log(f"credits: invoice read failed: {e}")
-        lines = ["↩️ זיכוי / ביטול מסמך בקופה:", ""]
-        for i, r in enumerate(new, 1):
-            det = details.get(r["doc"], {})
-            hour = r["date"].split(" ")[-1]
-            lines.append(f"{i}. {r['type']} — {r['total']} ₪ (שעה {hour}, מסמך {r['doc']})")
-            item = det.get("item")
-            if item and item != "כללי":
-                lines.append(f"   📦 {item}")
-            if r.get("card") and r["card"] not in ("0", ""):
-                lines.append(f"   🧾 לקוח: {r['card']}")
-            lines.append(f"   👤 הפיק/ה: {r['employee'] or det.get('seller') or '—'}")
-            if det.get("note"):
-                lines.append(f"   📝 {det['note']}")
-        if tg_send("\n".join(lines)):
-            seen |= {f"{today}|{r['key']}" for r in new}
-            json.dump(sorted(seen), open(CREDITS_SEEN_FILE, "w"))
-    publish("credits_watch", now().strftime("%H:%M"), {"today": hits, "new": len(new)})
-
+    details = {}
+    try:
+        texts, _ = open_invoice_pdfs(c, [r["doc"] for r in new])
+        details = {d: invoice_details(t) for d, t in texts.items() if t and not t.startswith("ERROR")}
+    except Exception as e:
+        log(f"credits: invoice read failed: {e}")
+    lines = (["🧪 בדיקה — דוגמה מהימים האחרונים:", ""] if test else []) + ["↩️ זיכוי / ביטול חשבונית בקופה:", ""]
+    for i, r in enumerate(new, 1):
+        det = details.get(r["doc"], {})
+        hour = r["date"].split(" ")[-1]
+        day = "" if r["date"].startswith(today) else r["date"].split(" ")[0] + " "
+        amount = f"{abs(total(r)):,.2f}"
+        lines.append(f"{i}. {r['type']} — {amount} ₪ ({day}שעה {hour}, מסמך {r['doc']})")
+        item = det.get("item")
+        if item and item != "כללי":
+            lines.append(f"   📦 {item}")
+        if any(cb["date"] == r["date"] and abs(total(cb)) == abs(total(r)) for cb in cash_back):
+            lines.append("   💵 הוחזר כסף ללקוח")
+        if r.get("card") and r["card"] not in ("0", ""):
+            lines.append(f"   🧾 לקוח: {r['card']}")
+        lines.append(f"   👤 הפיק/ה: {r['employee'] or det.get('seller') or '—'}")
+        if det.get("note"):
+            lines.append(f"   📝 {det['note']}")
+    if tg_send("\n".join(lines)) and not test:
+        seen |= {f"{today}|{r['key']}" for r in new}
+        json.dump(sorted(seen), open(CREDITS_SEEN_FILE, "w"))
+    publish("credits_watch", now().strftime("%H:%M"), {"today": hits, "new": len(new), "test": test})
 
 def watch_all(c):
     try:
