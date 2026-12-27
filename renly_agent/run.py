@@ -1149,7 +1149,7 @@ def msg_search(c, q, with_cost=True):
         if with_cost and it["cost"] is not None:
             inc = it["cost"] * 1.18
             prof = (it["price"] or 0) - inc
-            lines.append(f"   מכירה {money(it['price'] or 0)} | עלות כולל מע\"מ {money(inc)} (לפני מע\"מ {it['cost']:,.2f}) | רווח ~{money(prof)}")
+            lines.append(f"   מכירה {money(it['price'] or 0)} | עלות כולל מע\"מ {money(inc)} | רווח ~{money(prof)}")
         elif with_cost:
             lines.append(f"   מכירה {money(it['price'] or 0)} | עלות לא רשומה")
         lines.append(f"   {stock_txt} | ברקוד {it['barcode']}")
