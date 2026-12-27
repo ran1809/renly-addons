@@ -764,7 +764,7 @@ def serials_check(c, job):
     log(f"serials: {len(out)} devices, {len(bad)} without serial")
 
 
-SELLER_RE = re.compile(r"(?:קופאי|קופאית|מוכר|מוכרת|סוכן|נציג|עובד|משתמש)\s*[:\-]?\s*([\u0590-\u05FFA-Za-z]+(?:\s[\u0590-\u05FFA-Za-z]+)?)")
+SELLER_RE = re.compile(r"מפיק המסמך[\s:\-]*\d*[\s:\-]*([\u0590-\u05FFA-Za-z]+(?:[ ][\u0590-\u05FFA-Za-z]+)?)")
 
 
 def invoice_details(text):
