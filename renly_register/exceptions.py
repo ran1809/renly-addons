@@ -103,6 +103,13 @@ def parse_copies(text):
     return rows
 
 
+def has_suspects(result):
+    """True if the day has anything worth a human look: a refund/void/cash-out flag,
+    a missing (deleted) invoice, or an employee with an outlier refund rate.
+    The per-employee summary and the expected-cash figure are context, not suspects."""
+    return bool(result.get("flags") or result.get("gaps") or result.get("outliers"))
+
+
 def parse_pages(texts):
     """Parse several scraped pages of 'העתקי מסמך' and merge them, de-duping by
     document number (the same doc can reappear across page boundaries). Keeps the
