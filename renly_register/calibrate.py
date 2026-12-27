@@ -36,9 +36,9 @@ MEDIA_DIR = os.environ.get("CAL_MEDIA_DIR", "/media/cal")
 AI_ENTITY = os.environ.get("AI_TASK_ENTITY", "ai_task.claude_ai_task")
 
 # payment window around the logged minute, and how densely to sample it
-WINDOW_BEFORE_S = int(os.environ.get("CAL_BEFORE_S", "75"))   # cash usually precedes the receipt
-WINDOW_AFTER_S = int(os.environ.get("CAL_AFTER_S", "30"))
-EVERY_S = int(os.environ.get("CAL_EVERY_S", "3"))             # a frame every 3s
+WINDOW_BEFORE_S = int(os.environ.get("CAL_BEFORE_S", "45"))   # cash usually precedes the receipt
+WINDOW_AFTER_S = int(os.environ.get("CAL_AFTER_S", "20"))
+EVERY_S = int(os.environ.get("CAL_EVERY_S", "4"))             # a frame every 4s
 
 VISION_INSTRUCTIONS = (
     "This is a single frame from the register camera of a mobile-phone shop, "
@@ -76,22 +76,40 @@ def _iso_date(ddmmyyyy):
 
 def extract_frames(date_ddmmyyyy, time_hhmm, out_prefix):
     """Pull a clip around the transaction via the DVR playback RTSP and extract
-    one frame every EVERY_S seconds. Returns the list of frame file paths.
+    one frame every EVERY_S seconds. Returns (frame paths, debug dict).
     Uses the same playback URL the HA generic camera streams, so ffmpeg reads it."""
     os.makedirs(MEDIA_DIR, exist_ok=True)
+    # clear any old frames for this prefix
+    for f in os.listdir(MEDIA_DIR):
+        if f.startswith(out_prefix + "_") and f.endswith(".jpg"):
+            try:
+                os.remove(os.path.join(MEDIA_DIR, f))
+            except OSError:
+                pass
     start = _hhmmss(time_hhmm, -WINDOW_BEFORE_S)
     length = WINDOW_BEFORE_S + WINDOW_AFTER_S
     url = (f"rtsp://{DVR}:554/chID={CH}&date={_iso_date(date_ddmmyyyy)}"
            f"&time={start}&timelen={length}&streamType=main&action=playback")
     pattern = os.path.join(MEDIA_DIR, f"{out_prefix}_%03d.jpg")
-    cmd = ["ffmpeg", "-y", "-rtsp_transport", "tcp", "-i", url,
-           "-vf", f"fps=1/{EVERY_S}", "-q:v", "3", pattern]
-    subprocess.run(cmd, timeout=length + 60,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # -t bounds reading; rw_timeout caps a stalled connection (microseconds)
+    cmd = ["ffmpeg", "-y", "-rtsp_transport", "tcp", "-rw_timeout", "15000000",
+           "-i", url, "-t", str(length), "-vf", f"fps=1/{EVERY_S}",
+           "-q:v", "3", pattern]
+    dbg = {"rc": None, "err": "", "n": 0}
+    try:
+        p = subprocess.run(cmd, timeout=length + 45,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        dbg["rc"] = p.returncode
+        dbg["err"] = (p.stderr or b"").decode("utf-8", "replace")[-300:]
+    except subprocess.TimeoutExpired:
+        dbg["rc"] = "timeout"
+    except Exception as e:
+        dbg["rc"] = f"exc:{type(e).__name__}:{str(e)[:80]}"
     frames = sorted(
         os.path.join(MEDIA_DIR, f) for f in os.listdir(MEDIA_DIR)
         if f.startswith(out_prefix + "_") and f.endswith(".jpg"))
-    return frames
+    dbg["n"] = len(frames)
+    return frames, dbg
 
 
 def ai_cash_check(frame_path):
@@ -123,21 +141,29 @@ def calibrate_transaction(txn):
     """Extract frames for one transaction and find the cash moment, if any.
     Returns the transaction enriched with cash_seen, denominations, best frame."""
     prefix = f"{_iso_date(txn['date'])}_{txn.get('doc', '')}".replace("/", "")
-    frames = extract_frames(txn["date"], txn["time"], prefix)
     best = {"cash_visible": False, "confidence": 0.0, "denominations": "", "note": ""}
     best_frame = None
+    ai_err = ""
+    try:
+        frames, dbg = extract_frames(txn["date"], txn["time"], prefix)
+    except Exception as e:
+        frames, dbg = [], {"rc": f"extract_exc:{str(e)[:80]}", "n": 0, "err": ""}
     for fp in frames:
         try:
             v = ai_cash_check(fp)
         except Exception as e:
-            v = {"cash_visible": False, "error": str(e)[:120]}
+            ai_err = f"{type(e).__name__}:{str(e)[:80]}"
+            v = {"cash_visible": False}
         if v.get("cash_visible") and float(v.get("confidence") or 0) >= float(best.get("confidence") or 0):
             best, best_frame = v, fp
             if float(v.get("confidence") or 0) >= 0.85:
                 break  # a confident hit is enough
     return {
         **txn,
-        "frames": len(frames),
+        "frames": dbg.get("n", 0),
+        "ffmpeg_rc": dbg.get("rc"),
+        "ffmpeg_err": dbg.get("err", "")[-180:],
+        "ai_err": ai_err,
         "cash_seen": bool(best.get("cash_visible")),
         "denominations": best.get("denominations", ""),
         "confidence": best.get("confidence", 0.0),
@@ -146,9 +172,17 @@ def calibrate_transaction(txn):
     }
 
 
-def calibrate(transactions):
-    results = [calibrate_transaction(t) for t in transactions]
-    seen = [r for r in results if r["cash_seen"]]
+def calibrate(transactions, progress=None):
+    results = []
+    for i, t in enumerate(transactions):
+        try:
+            r = calibrate_transaction(t)
+        except Exception as e:
+            r = {**t, "frames": 0, "cash_seen": False, "error": str(e)[:160]}
+        results.append(r)
+        if progress:
+            progress(i + 1, len(transactions), r)
+    seen = [r for r in results if r.get("cash_seen")]
     return {
         "results": results,
         "count": len(results),
@@ -198,23 +232,44 @@ def _load_transactions():
         return []
 
 
-if __name__ == "__main__":
-    txns = _load_transactions()
-    print(f"calibrating {len(txns)} transactions", file=sys.stderr)
-    post_sensor("sensor.renly_calibration", "running", {"count": len(txns)})
-    cal = calibrate(txns)
-    report = report_text(cal)
-    print(report)
-    try:
-        os.makedirs(MEDIA_DIR, exist_ok=True)
-        json.dump(cal, open(os.path.join(MEDIA_DIR, "calibration_result.json"), "w"),
-                  ensure_ascii=False, indent=2)
-    except Exception as e:
-        print(f"save failed: {e}", file=sys.stderr)
-    post_sensor("sensor.renly_calibration", f"{cal['cash_seen']}/{cal['count']}", {
-        "catch_rate": cal["catch_rate"],
-        "count": cal["count"],
-        "cash_seen": cal["cash_seen"],
-        "report": report,
-        "results": cal["results"],
+def _progress(done, total, last):
+    """After each transaction, publish a live status so it can be watched."""
+    post_sensor("sensor.renly_calibration", f"running {done}/{total}", {
+        "count": total, "done": done,
+        "last_doc": last.get("doc", ""),
+        "last_frames": last.get("frames", 0),
+        "last_ffmpeg_rc": last.get("ffmpeg_rc"),
+        "last_ffmpeg_err": last.get("ffmpeg_err", ""),
+        "last_ai_err": last.get("ai_err", ""),
+        "last_cash": last.get("cash_seen", False),
+        "last_denoms": last.get("denominations", ""),
     })
+
+
+if __name__ == "__main__":
+    try:
+        txns = _load_transactions()
+        print(f"calibrating {len(txns)} transactions", file=sys.stderr)
+        post_sensor("sensor.renly_calibration", f"running 0/{len(txns)}", {"count": len(txns)})
+        cal = calibrate(txns, progress=_progress)
+        report = report_text(cal)
+        print(report)
+        try:
+            json.dump(cal, open(os.path.join(MEDIA_DIR, "calibration_result.json"), "w"),
+                      ensure_ascii=False, indent=2)
+        except Exception as e:
+            print(f"save failed: {e}", file=sys.stderr)
+        post_sensor("sensor.renly_calibration", f"{cal['cash_seen']}/{cal['count']}", {
+            "catch_rate": cal["catch_rate"],
+            "count": cal["count"],
+            "cash_seen": cal["cash_seen"],
+            "report": report,
+            "results": cal["results"],
+        })
+    except Exception as e:
+        import traceback
+        post_sensor("sensor.renly_calibration", "error", {
+            "error": f"{type(e).__name__}: {str(e)[:200]}",
+            "trace": traceback.format_exc()[-400:],
+        })
+        raise
