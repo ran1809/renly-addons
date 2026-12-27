@@ -171,9 +171,50 @@ def report_text(cal, title="כיול זיהוי מזומן — נתונים אמ
     return "\n".join(lines)
 
 
+def post_sensor(entity, state, attrs):
+    """Publish a result to an HA sensor via the Core API so it can be read back."""
+    req = urllib.request.Request(
+        f"{CORE}/api/states/{entity}",
+        data=json.dumps({"state": str(state)[:255], "attributes": attrs}).encode(),
+        headers={"Authorization": f"Bearer {TOKEN}",
+                 "Content-Type": "application/json"},
+        method="POST")
+    try:
+        urllib.request.urlopen(req, timeout=30).read()
+    except Exception as e:
+        print(f"post_sensor failed: {e}", file=sys.stderr)
+
+
+def _load_transactions():
+    """Transactions from argv (a JSON file) or the add-on options
+    (calibrate_transactions: a JSON string)."""
+    if len(sys.argv) > 1:
+        return json.load(open(sys.argv[1], encoding="utf-8"))
+    try:
+        opts = json.load(open("/data/options.json", encoding="utf-8"))
+        raw = opts.get("calibrate_transactions") or "[]"
+        return json.loads(raw)
+    except Exception:
+        return []
+
+
 if __name__ == "__main__":
-    txns = json.load(open(sys.argv[1], encoding="utf-8"))
+    txns = _load_transactions()
+    print(f"calibrating {len(txns)} transactions", file=sys.stderr)
+    post_sensor("sensor.renly_calibration", "running", {"count": len(txns)})
     cal = calibrate(txns)
-    print(report_text(cal))
-    json.dump(cal, open("/media/cal/calibration_result.json", "w"),
-              ensure_ascii=False, indent=2)
+    report = report_text(cal)
+    print(report)
+    try:
+        os.makedirs(MEDIA_DIR, exist_ok=True)
+        json.dump(cal, open(os.path.join(MEDIA_DIR, "calibration_result.json"), "w"),
+                  ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"save failed: {e}", file=sys.stderr)
+    post_sensor("sensor.renly_calibration", f"{cal['cash_seen']}/{cal['count']}", {
+        "catch_rate": cal["catch_rate"],
+        "count": cal["count"],
+        "cash_seen": cal["cash_seen"],
+        "report": report,
+        "results": cal["results"],
+    })

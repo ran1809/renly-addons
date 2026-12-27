@@ -9,6 +9,7 @@ RUN apt-get update \
 RUN pip install --no-cache-dir opencv-python-headless numpy requests
 
 COPY detector.py /detector.py
+COPY calibrate.py /calibrate.py
 COPY run.sh /run.sh
 RUN chmod +x /run.sh
 
