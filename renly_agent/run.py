@@ -525,6 +525,12 @@ def do_job(job):
                 bot_job(c, job)
             elif name == "serials":
                 serials_check(c, job)
+            elif name == "invoice":
+                texts, missing = open_invoice_pdfs(c, job.get("docs", []))
+                publish(job.get("sensor", "invoice"), f"{len(texts)} found",
+                        {"texts": {d: t[:6000] for d, t in texts.items()},
+                         "details": {d: invoice_details(t) for d, t in texts.items() if t and not t.startswith("ERROR")},
+                         "not_found": missing})
             elif name in RECIPES:
                 res = run_steps(c, RECIPES[name])
                 publish(name, "ok", {"results": res})
