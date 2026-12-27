@@ -758,6 +758,26 @@ def serials_check(c, job):
     log(f"serials: {len(out)} devices, {len(bad)} without serial")
 
 
+SELLER_RE = re.compile(r"(?:קופאי|קופאית|מוכר|מוכרת|סוכן|נציג|עובד|משתמש)\s*[:\-]?\s*([\u0590-\u05FFA-Za-z]+(?:\s[\u0590-\u05FFA-Za-z]+)?)")
+
+
+def invoice_details(text):
+    """Item description, note and seller name from an invoice copy (for "כללי" sales)."""
+    notes = invoice_notes_text(text)
+    item, note = "", []
+    for l in notes.splitlines():
+        if ITEM_LINE_RE.match(l):
+            if not item:
+                words = [w for w in re.split(r"\s{2,}", l) if not re.fullmatch(r"-?[\d,.]+", w)]
+                item = " ".join(dict.fromkeys(words)).strip()
+        elif item and not note:
+            note.append(l)
+    t = re.sub("[\u200e\u200f\u202a-\u202e]", "", text)
+    m = SELLER_RE.search(t)
+    return {"item": item, "note": " ".join(note)[:120], "seller": m.group(1) if m else "",
+            "head": t[:1500]}
+
+
 GENERAL_COSTS_URL = "https://docs.google.com/spreadsheets/d/1IoqMXfzljwQzkb8wy4eZl1IWytwP5u1m0hcLg49miLk/edit#gid=11"
 
 
@@ -778,10 +798,25 @@ def watch_general(c):
             new.append(r)
             seen.add(key)
     if new:
+        details = {}
+        try:
+            texts, _ = open_invoice_pdfs(c, [r["doc"] for r in new])
+            for d, t in texts.items():
+                if t and not t.startswith("ERROR"):
+                    details[d] = invoice_details(t)
+        except Exception as e:
+            log(f"general: invoice read failed: {e}")
         lines = ["⚠️ נמכר על קוד \"כללי\" (לא יורד מהמלאי):", ""]
         for i, r in enumerate(new, 1):
             q = "" if r["qty"] in ("1.00", "1") else f" × {r['qty'].rstrip('0').rstrip('.')}"
-            lines.append(f"{i}. {r['name']}{q} — {r['amount']} ₪ (שעה {r['hour']}, מסמך {r['doc']})")
+            det = details.get(r["doc"], {})
+            item = det.get("item") or ""
+            name = item if item and item != "כללי" else "❓ לא נרשם שם מוצר בקופה"
+            lines.append(f"{i}. {name}{q} — {r['amount']} ₪ (שעה {r['hour']}, מסמך {r['doc']})")
+            if det.get("seller"):
+                lines.append(f"   👤 מכר/ה: {det['seller']}")
+            if det.get("note"):
+                lines.append(f"   📝 {det['note']}")
         lines += ["", "אם זה מוצר שיש לו קוד בקופה — כדאי לתקן את המכירה או את המלאי.",
                   "", "✏️ עלות למוצר כללי — כתוב בעמודה \"עלות ליחידה\" (אם כבר רשום — אין צורך):",
                   GENERAL_COSTS_URL]
@@ -789,7 +824,8 @@ def watch_general(c):
             json.dump(sorted(seen), open(SEEN_FILE, "w"))
     else:
         json.dump(sorted(seen), open(SEEN_FILE, "w"))
-    publish("general_watch", now().strftime("%H:%M"), {"today_general": rows, "new": len(new)})
+    publish("general_watch", now().strftime("%H:%M"), {"today_general": rows, "new": len(new),
+            "details": locals().get("details", {})})
 
 
 def watch_loop():
@@ -1113,7 +1149,7 @@ def msg_search(c, q, with_cost=True):
         if with_cost and it["cost"] is not None:
             inc = it["cost"] * 1.18
             prof = (it["price"] or 0) - inc
-            lines.append(f"   מכירה {money(it['price'] or 0)} | עלות {it['cost']:,.2f} לפני מע\"מ ({inc:,.0f} כולל) | רווח ~{money(prof)}")
+            lines.append(f"   מכירה {money(it['price'] or 0)} | עלות כולל מע\"מ {money(inc)} (לפני מע\"מ {it['cost']:,.2f}) | רווח ~{money(prof)}")
         elif with_cost:
             lines.append(f"   מכירה {money(it['price'] or 0)} | עלות לא רשומה")
         lines.append(f"   {stock_txt} | ברקוד {it['barcode']}")
