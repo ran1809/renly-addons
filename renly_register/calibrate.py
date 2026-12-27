@@ -91,8 +91,8 @@ def extract_frames(date_ddmmyyyy, time_hhmm, out_prefix):
     url = (f"rtsp://{DVR}:554/chID={CH}&date={_iso_date(date_ddmmyyyy)}"
            f"&time={start}&timelen={length}&streamType=main&action=playback")
     pattern = os.path.join(MEDIA_DIR, f"{out_prefix}_%03d.jpg")
-    # -t bounds reading; rw_timeout caps a stalled connection (microseconds)
-    cmd = ["ffmpeg", "-y", "-rtsp_transport", "tcp", "-rw_timeout", "15000000",
+    # -t bounds how much of the (real-time) playback stream we read
+    cmd = ["ffmpeg", "-y", "-rtsp_transport", "tcp",
            "-i", url, "-t", str(length), "-vf", f"fps=1/{EVERY_S}",
            "-q:v", "3", pattern]
     dbg = {"rc": None, "err": "", "n": 0}

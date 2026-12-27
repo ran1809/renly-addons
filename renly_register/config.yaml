@@ -1,5 +1,5 @@
 name: Renly Register Detector
-version: "1.0.6"
+version: "1.0.7"
 slug: renly_register
 description: >-
   Watches the shop register camera and reports cash-drawer and change-cabinet
