@@ -1653,6 +1653,182 @@ def looks_like_question(text):
     return "?" in text or len(text.split()) >= 6
 
 
+# ---------------------------------------------------------------- "צוות רנלי" employee bot (shop phone only, no costs)
+TEAM_FILE = "/data/team.json"          # {"chat_id": ..., "pending": ..., "offset": ...}
+TEAM_REPORTS = "/data/team_reports.json"
+T_MISSING = "📦 פריט חסר חריג"
+T_ASKED = "🙋 לקוח ביקש מוצר שאין"
+T_WAITING = "⏳ לקוח מחכה למוצר"
+T_DEFECT = "⚠️ מוצר תקול / החזרה"
+T_KINDS = {T_MISSING: "פריט חסר", T_ASKED: "לקוח ביקש — אין אצלנו", T_WAITING: "לקוח מחכה למוצר", T_DEFECT: "מוצר תקול / החזרה"}
+T_HINT = {T_MISSING: "📦 כתוב את שם המוצר, או צלם אותו / את הברקוד. אפשר גם הקלטה.",
+          T_ASKED: "🙋 מה הלקוח ביקש? כתוב, צלם או הקלט.",
+          T_WAITING: "⏳ כתוב: איזה מוצר + שם הלקוח + טלפון.\nלמשל: כיסוי S26 Ultra ורוד — דנה 0501234567",
+          T_DEFECT: "⚠️ איזה מוצר, מה הבעיה, ומאיזה ספק אם ידוע. אפשר לצלם."}
+T_STAFF = ["אביחי", "רן"]
+TEAM_KB = {"keyboard": [[T_MISSING, T_ASKED], [T_WAITING, T_DEFECT]], "resize_keyboard": True, "is_persistent": True}
+
+
+def team_tok():
+    try:
+        return (options().get("team_bot_token") or "").strip()
+    except Exception:
+        return ""
+
+
+def team_state(upd=None):
+    try:
+        st = json.load(open(TEAM_FILE))
+    except Exception:
+        st = {}
+    if upd:
+        st.update(upd)
+        json.dump(st, open(TEAM_FILE, "w"))
+    return st
+
+
+def team_api(method, files=None, **data):
+    try:
+        return requests.post(f"https://api.telegram.org/bot{team_tok()}/{method}", data=data, files=files, timeout=30)
+    except Exception as e:
+        log(f"team {method}: {type(e).__name__}")
+
+
+def team_send(chat, text, kb=TEAM_KB, inline=None):
+    data = {"chat_id": chat, "text": text}
+    if inline:
+        data["reply_markup"] = json.dumps(inline, ensure_ascii=False)
+    elif kb:
+        data["reply_markup"] = json.dumps(kb, ensure_ascii=False)
+    team_api("sendMessage", **data)
+
+
+def team_file(fid):
+    tok = team_tok()
+    r = requests.get(f"https://api.telegram.org/bot{tok}/getFile", params={"file_id": fid}, timeout=20)
+    path = r.json().get("result", {}).get("file_path")
+    return requests.get(f"https://api.telegram.org/file/bot{tok}/{path}", timeout=60).content if path else None
+
+
+def ran_photo(data, caption):
+    c = tg_conf()
+    try:
+        requests.post(f"https://api.telegram.org/bot{c['token']}/sendPhoto", data={"chat_id": c["chat_id"], "caption": caption[:1000]},
+                      files={"photo": ("p.jpg", data)}, timeout=60)
+    except Exception as e:
+        log(f"ran photo: {type(e).__name__}")
+
+
+def team_reports(add=None):
+    try:
+        rep = json.load(open(TEAM_REPORTS))
+    except Exception:
+        rep = []
+    if add:
+        add["id"] = (max([r.get("id", 0) for r in rep]) + 1) if rep else 1
+        rep.append(add)
+        json.dump(rep, open(TEAM_REPORTS, "w"), ensure_ascii=False)
+        publish("team_reports", len(rep), {"reports": rep[-300:]})
+    return rep
+
+
+def team_save(kind, who, text, photo=None):
+    e = {"time": now().strftime("%d.%m.%Y %H:%M"), "kind": T_KINDS[kind], "who": who, "text": text or "",
+         "photo": bool(photo)}
+    if photo:
+        codes = []
+        try:
+            codes = decode_barcodes(photo)
+        except Exception:
+            pass
+        if codes:
+            e["barcode"] = codes[0]
+    e = dict(e)
+    team_reports(add=e)
+    head = {T_DEFECT: "⚠️ צוות רנלי — מוצר תקול / החזרה", T_WAITING: "⏳ צוות רנלי — לקוח מחכה למוצר",
+            T_ASKED: "🙋 צוות רנלי — לקוח ביקש מוצר שאין", T_MISSING: "📦 צוות רנלי — פריט חסר"}[kind]
+    msg = f"{head}\nמדווח: {who}\n{text or '(תמונה)'}" + (f"\nברקוד: {e['barcode']}" if e.get("barcode") else "")
+    if photo:
+        ran_photo(photo, msg)
+    else:
+        tg_send(msg)
+
+
+def team_loop():
+    """Long-poll the employee bot. Only the approved shop chat is served."""
+    flow = {}   # chat -> {"kind":..., "who":...}
+    while True:
+        tok = team_tok()
+        if not tok:
+            time.sleep(60)
+            continue
+        st = team_state()
+        try:
+            r = requests.get(f"https://api.telegram.org/bot{tok}/getUpdates",
+                             params={"offset": st.get("offset", 0), "timeout": 50,
+                                     "allowed_updates": '["message","callback_query"]'}, timeout=65)
+            ups = r.json().get("result", []) if r.ok else []
+            if not r.ok:
+                time.sleep(20)
+        except Exception as e:
+            log(f"team poll: {type(e).__name__}")
+            time.sleep(10)
+            continue
+        for u in ups:
+            team_state({"offset": u["update_id"] + 1})
+            st = team_state()
+            cq = u.get("callback_query")
+            if cq:
+                chat = str(cq.get("message", {}).get("chat", {}).get("id"))
+                team_api("answerCallbackQuery", callback_query_id=cq["id"])
+                d = cq.get("data", "")
+                if chat == str(st.get("chat_id")) and d.startswith("who:") and chat in flow:
+                    flow[chat]["who"] = d[4:]
+                    team_send(chat, T_HINT[flow[chat]["kind"]], kb=None)
+                continue
+            m = u.get("message") or {}
+            chat = str(m.get("chat", {}).get("id"))
+            text = (m.get("text") or m.get("caption") or "").strip()
+            if chat != str(st.get("chat_id")):
+                if text.startswith("/start") and not st.get("chat_id"):
+                    team_state({"pending": chat})
+                    name = " ".join(x for x in [m.get("from", {}).get("first_name"), m.get("from", {}).get("last_name")] if x)
+                    tg_send(f"🔐 בקשת חיבור לבוט \"צוות רנלי\" מ: {name or 'לא ידוע'}.\nזה הטלפון של החנות?",
+                            inline={"inline_keyboard": [[{"text": "✅ כן, לאשר", "callback_data": f"team:ok:{chat}"},
+                                                         {"text": "❌ לא", "callback_data": "team:no"}]]})
+                    team_send(chat, "⏳ הבקשה נשלחה לרן לאישור.", kb=None)
+                elif text.startswith("/start"):
+                    team_send(chat, "הבוט הזה פועל רק מהטלפון של רנלי.", kb=None)
+                continue
+            if text in T_KINDS:
+                flow[chat] = {"kind": text}
+                team_send(chat, "מי מדווח?", inline={"inline_keyboard": [[{"text": n, "callback_data": f"who:{n}"} for n in T_STAFF]]})
+                continue
+            if text.startswith("/start") or text in ("תפריט", "/menu"):
+                team_send(chat, "👋 צוות רנלי — בחר כפתור.")
+                continue
+            f = flow.get(chat)
+            if not f or not f.get("who"):
+                team_send(chat, "בחר קודם כפתור מהתפריט 👇")
+                continue
+            photo = None
+            try:
+                if m.get("photo"):
+                    photo = team_file(m["photo"][-1]["file_id"])
+                elif m.get("voice") or m.get("audio"):
+                    text = transcribe(team_file((m.get("voice") or m.get("audio"))["file_id"]))
+            except Exception as e:
+                log(f"team media: {type(e).__name__}")
+                if not text:
+                    team_send(chat, "😕 לא הצלחתי לקלוט את זה. נסה שוב או כתוב.")
+                    continue
+            if not text and not photo:
+                continue
+            team_save(f["kind"], f["who"], text, photo)
+            flow.pop(chat, None)
+            team_send(chat, "✅ נרשם, תודה!" + (f"\n„{text}”" if text else ""))
+
+
 def bot_job(c, job):
     cmd = job.get("cmd")
     try:
@@ -1707,6 +1883,17 @@ def bot_loop():
                     hide_repairs([num])
                     tg_api("answerCallbackQuery", callback_query_id=cq["id"], text=f"תיקון {num} הוסר מהרשימה")
                     tg_send(f"✅ תיקון {num} סומן כסגור — לא יופיע יותר ברשימות ובסיכום סוף היום.\n(בקופה עצמה הוא לא השתנה.)")
+                elif str(cq.get("from", {}).get("id")) == str(conf.get("chat_id")) and \
+                        str(cq.get("data", "")).startswith("team:"):
+                    tg_api("answerCallbackQuery", callback_query_id=cq["id"])
+                    if cq["data"].startswith("team:ok:"):
+                        tc = cq["data"][8:]
+                        team_state({"chat_id": tc, "pending": None})
+                        team_send(tc, "✅ מחובר! זה הבוט של צוות רנלי — בחר כפתור.")
+                        tg_send("✅ הטלפון של החנות חובר לבוט צוות רנלי.")
+                    else:
+                        team_state({"pending": None})
+                        tg_send("❌ הבקשה נדחתה.")
                 elif str(cq.get("from", {}).get("id")) == str(conf.get("chat_id")) and \
                         str(cq.get("data", "")).startswith("rule:"):
                     if cq["data"] == "rule:yes" and PENDING_RULES:
@@ -1783,6 +1970,7 @@ def main():
     # reports are driven by the cloud scheduled tasks (stdin jobs); only the "כללי" watch runs here
     threading.Thread(target=watch_loop, daemon=True).start()
     threading.Thread(target=bot_loop, daemon=True).start()
+    threading.Thread(target=team_loop, daemon=True).start()
     while True:
         job = jobs.get()
         try:
