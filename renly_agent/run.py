@@ -1733,6 +1733,19 @@ def team_reports(add=None):
     return rep
 
 
+def team_mark_done(rid):
+    rep = team_reports()
+    hit = None
+    for r in rep:
+        if str(r.get("id")) == str(rid):
+            r["done"] = now().strftime("%d.%m.%Y %H:%M")
+            hit = r
+    if hit:
+        json.dump(rep, open(TEAM_REPORTS, "w"), ensure_ascii=False)
+        publish("team_reports", len(rep), {"reports": rep[-300:]})
+    return hit
+
+
 def team_save(kind, who, text, photo=None):
     e = {"time": now().strftime("%d.%m.%Y %H:%M"), "kind": T_KINDS[kind], "who": who, "text": text or "",
          "photo": bool(photo)}
@@ -1749,7 +1762,15 @@ def team_save(kind, who, text, photo=None):
     head = {T_DEFECT: "⚠️ צוות רנלי — מוצר תקול / החזרה", T_WAITING: "⏳ צוות רנלי — לקוח מחכה למוצר",
             T_ASKED: "🙋 צוות רנלי — לקוח ביקש מוצר שאין", T_MISSING: "📦 צוות רנלי — פריט חסר"}[kind]
     msg = f"{head}\nמדווח: {who}\n{text or '(תמונה)'}" + (f"\nברקוד: {e['barcode']}" if e.get("barcode") else "")
-    if photo:
+    if kind == T_WAITING:
+        msg += "\n\nיישאר ברשימה עד שתסמן שהלקוח עודכן."
+        inline = {"inline_keyboard": [[{"text": "✅ הלקוח עודכן", "callback_data": f"wait:{e['id']}"}]]}
+        if photo:
+            ran_photo(photo, msg)
+            tg_send(f"⏳ לקוח מחכה #{e['id']}", inline=inline)
+        else:
+            tg_send(msg, inline=inline)
+    elif photo:
         ran_photo(photo, msg)
     else:
         tg_send(msg)
@@ -1838,18 +1859,27 @@ def msg_team(days=7):
             return dt.datetime.strptime(r["time"], "%d.%m.%Y %H:%M").replace(tzinfo=TZ)
         except Exception:
             return now()
-    rec = [r for r in rep if when(r) >= cut]
-    if not rec:
-        return f"👥 אין דיווחי צוות ב-{days} הימים האחרונים."
-    lines = [f"👥 דיווחי צוות — {days} ימים אחרונים ({len(rec)})"]
-    for kind, icon in (("פריט חסר", "📦"), ("לקוח ביקש — אין אצלנו", "🙋"), ("לקוח מחכה למוצר", "⏳"), ("מוצר תקול / החזרה", "⚠️")):
+    waiting = [r for r in rep if r.get("kind") == "לקוח מחכה למוצר" and not r.get("done")]
+    rec = [r for r in rep if when(r) >= cut and r.get("kind") != "לקוח מחכה למוצר"]
+    if not rec and not waiting:
+        return f"👥 אין דיווחי צוות ב-{days} הימים האחרונים, ואין לקוחות שמחכים."
+    lines = [f"👥 דיווחי צוות — {days} ימים אחרונים"]
+    if waiting:
+        lines += ["", f"⏳ לקוחות שמחכים למוצר — עד שתסמן ({len(waiting)})"]
+        for r in waiting:
+            lines.append(f"• #{r['id']} {r['time'][:5]} {r.get('text') or '(תמונה)'} ({r.get('who')})")
+    for kind, icon in (("פריט חסר", "📦"), ("לקוח ביקש — אין אצלנו", "🙋"), ("מוצר תקול / החזרה", "⚠️")):
         rows = [r for r in rec if r.get("kind") == kind]
         if rows:
             lines += ["", f"{icon} {kind} ({len(rows)})"]
             for r in rows:
                 t = r.get("text") or "(תמונה)"
                 lines.append(f"• {r['time'][:5]} {t}" + (f" — ברקוד {r['barcode']}" if r.get("barcode") else "") + f" ({r.get('who')})")
-    return "\n".join(lines)
+    text = "\n".join(lines)
+    if waiting:
+        kb = [[{"text": f"✅ #{r['id']} עודכן", "callback_data": f"wait:{r['id']}"}] for r in waiting[:20]]
+        return text, {"inline_keyboard": kb}
+    return text
 
 
 def bot_job(c, job):
@@ -1907,6 +1937,12 @@ def bot_loop():
                     tg_api("answerCallbackQuery", callback_query_id=cq["id"], text=f"תיקון {num} הוסר מהרשימה")
                     tg_send(f"✅ תיקון {num} סומן כסגור — לא יופיע יותר ברשימות ובסיכום סוף היום.\n(בקופה עצמה הוא לא השתנה.)")
                 elif str(cq.get("from", {}).get("id")) == str(conf.get("chat_id")) and \
+                        str(cq.get("data", "")).startswith("wait:"):
+                    hit = team_mark_done(cq["data"][5:])
+                    tg_api("answerCallbackQuery", callback_query_id=cq["id"], text="סומן")
+                    if hit:
+                        tg_send(f"✅ סומן: הלקוח עודכן — {hit.get('text', '')[:120]}\nירד מרשימת הממתינים.")
+                elif str(cq.get("from", {}).get("id")) == str(conf.get("chat_id")) and \
                         str(cq.get("data", "")).startswith("team:"):
                     tg_api("answerCallbackQuery", callback_query_id=cq["id"])
                     if cq["data"].startswith("team:ok:"):
@@ -1962,7 +1998,11 @@ def bot_loop():
             elif text in ("/start", "תפריט", "/menu"):
                 tg_menu()
             elif text == B_TEAM:
-                tg_send(msg_team(), keyboard=True)
+                mt = msg_team()
+                if isinstance(mt, tuple):
+                    tg_send(mt[0], inline=mt[1])
+                else:
+                    tg_send(mt, keyboard=True)
             elif text == B_ASK:
                 pending = "ai"
                 tg_send("🤖 כתוב או הקלט שאלה חופשית — אעביר אותה ל-Claude.\nכדי לשמור כלל קבוע: כתוב „כלל: …”")
