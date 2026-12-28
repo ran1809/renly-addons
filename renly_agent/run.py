@@ -1280,11 +1280,20 @@ def watch_repairs(c):
         publish("repairs", len(cur), {"open": cur})
         return
     hid = hidden_repairs()
+    # a bad page load returns 0 rows (or far fewer) - that is not "everything closed"
+    prev_open = {k: v for k, v in prev.items() if not v.get("_miss")}
+    if prev_open and (not cur or len(cur) < len(prev_open) / 2):
+        log(f"repairs: read {len(cur)} rows vs {len(prev_open)} before - ignoring this scan")
+        return
     for num, r in cur.items():
+        r.pop("_miss", None)
         if num in hid:
             r["details"] = prev.get(num, {}).get("details", {})
             continue
-        if num not in prev:
+        if num not in prev or prev[num].get("_miss"):
+            if prev.get(num, {}).get("_miss"):  # it only looked gone for one scan
+                r["details"] = prev[num].get("details", {})
+                continue
             try:
                 d = repair_details(c, num)
             except Exception as e:
@@ -1298,12 +1307,18 @@ def watch_repairs(c):
         else:
             r["details"] = prev[num].get("details", {})
     for num, r in prev.items():
-        if num not in cur and num not in hid:
+        if num in cur or num in hid:
+            continue
+        if not r.get("_miss"):  # missing once: wait for the next scan to be sure
+            cur[num] = dict(r, _miss=1)
+            continue
+        if True:
             d = r.get("details") or {}
             tg_send(f"✅ תיקון {num} נסגר — {r.get('customer')}" +
                     (f" | {d.get('model')}" if d.get("model") else "") +
                     (f" | {d.get('price')} ₪" if d.get("price") and d.get("price") != "0" else ""))
     json.dump(cur, open(REPAIRS_FILE, "w"), ensure_ascii=False)
+    cur = {k: v for k, v in cur.items() if not v.get("_miss")}
     publish("repairs", len(cur), {"open": cur})
     n = now()
     end_slot = (n.weekday() == 4 and n.hour * 60 + n.minute >= 14 * 60 + 20) or \
