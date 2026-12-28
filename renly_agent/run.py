@@ -491,6 +491,19 @@ def do_job(job):
                 log(f"team bot check failed: {type(e).__name__}")
         status("idle", name)
         return
+    if name == "drive_check":
+        try:
+            tok = google_token()
+            if not tok:
+                log("drive check: no google_service_account set")
+            else:
+                r = requests.get(f"https://docs.googleapis.com/v1/documents/{TEAM_DOC_ID}",
+                                 params={"fields": "title"}, headers={"Authorization": f"Bearer {tok}"}, timeout=30)
+                log(f"drive check: {r.status_code} {r.json().get('title', '') if r.ok else r.text[:150]}")
+        except Exception as e:
+            log(f"drive check failed: {type(e).__name__}: {str(e)[:150]}")
+        status("idle", name)
+        return
     if name == "tg_test":
         tg_send(job.get("text", "בדיקה"))
         status("idle", name)
