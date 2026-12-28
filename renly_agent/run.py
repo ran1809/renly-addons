@@ -2173,6 +2173,9 @@ def invoice_search(c, f, max_pages=6):
         _copies_field(p, "שם לקוח / ספק", f["name"])
     time.sleep(3.5)
     rows = []
+    if not (f.get("doc") or f.get("note") or f.get("name")):
+        max_pages = 45
+    stop = False
     for _ in range(max_pages):
         for tr in p.locator("tr[data-row-key]").all():
             cells = [x.strip() for x in tr.locator("td").all_inner_texts()]
@@ -2180,8 +2183,13 @@ def invoice_search(c, f, max_pages=6):
                 continue
             rows.append({"key": tr.get_attribute("data-row-key") or "", "date": cells[2], "name": cells[4],
                          "type": cells[5], "doc": cells[6], "total": cells[8], "employee": cells[9]})
+            if f.get("from"):
+                try:
+                    stop = stop or dt.datetime.strptime(cells[2][:10], "%d/%m/%Y").date() < f["from"]
+                except ValueError:
+                    pass
         nxt = p.locator("li.ant-pagination-next:not(.ant-pagination-disabled)")
-        if nxt.count() == 0:
+        if stop or nxt.count() == 0:
             break
         nxt.first.click()
         time.sleep(2.5)
@@ -2201,7 +2209,7 @@ def invoice_search(c, f, max_pages=6):
     if f.get("card"):
         cand, rows = rows[:20], []
         if len(cand) == 20:
-            note = "בדקתי את 20 החשבוניות האחרונות שמתאימות. אם לא מצאתי — הוסף סכום או תאריך."
+            note = "בדקתי את 20 החשבוניות האחרונות שמתאימות. אם לא מצאתי — הוסף סכום או תאריך כדי לצמצם."
         pat = re.compile(rf"(?<!\d){f['card']}(?!\d)")
         if cand:
             _copies_open(c)
