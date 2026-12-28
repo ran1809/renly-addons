@@ -961,8 +961,9 @@ B_COMPARE = "📊 מול שבוע שעבר"
 B_LOW = "⚠️ חסר במלאי"
 B_ALERTS = "🔔 ההתראות שלי"
 B_ASK = "🤖 שאל את Claude"
+B_TEAM = "👥 דיווחי צוות"
 MENU_KEYBOARD = {"keyboard": [[B_SALES, B_RETURNS], [B_COST, B_STOCK], [B_DEVICES, B_LAB],
-                              [B_GENERAL, B_STAFF], [B_COMPARE, B_LOW], [B_ASK, B_ALERTS]],
+                              [B_GENERAL, B_STAFF], [B_COMPARE, B_LOW], [B_TEAM, B_ASK], [B_ALERTS]],
                  "resize_keyboard": True, "is_persistent": True}
 
 ALERTS_TEXT = """🔔 התראות מיידיות שנשלחות אליך (כל 20 דקות בשעות הפתיחה):
@@ -1829,6 +1830,28 @@ def team_loop():
             team_send(chat, "✅ נרשם, תודה!" + (f"\n„{text}”" if text else ""))
 
 
+def msg_team(days=7):
+    rep = team_reports()
+    cut = now() - dt.timedelta(days=days)
+    def when(r):
+        try:
+            return dt.datetime.strptime(r["time"], "%d.%m.%Y %H:%M").replace(tzinfo=TZ)
+        except Exception:
+            return now()
+    rec = [r for r in rep if when(r) >= cut]
+    if not rec:
+        return f"👥 אין דיווחי צוות ב-{days} הימים האחרונים."
+    lines = [f"👥 דיווחי צוות — {days} ימים אחרונים ({len(rec)})"]
+    for kind, icon in (("פריט חסר", "📦"), ("לקוח ביקש — אין אצלנו", "🙋"), ("לקוח מחכה למוצר", "⏳"), ("מוצר תקול / החזרה", "⚠️")):
+        rows = [r for r in rec if r.get("kind") == kind]
+        if rows:
+            lines += ["", f"{icon} {kind} ({len(rows)})"]
+            for r in rows:
+                t = r.get("text") or "(תמונה)"
+                lines.append(f"• {r['time'][:5]} {t}" + (f" — ברקוד {r['barcode']}" if r.get("barcode") else "") + f" ({r.get('who')})")
+    return "\n".join(lines)
+
+
 def bot_job(c, job):
     cmd = job.get("cmd")
     try:
@@ -1938,6 +1961,8 @@ def bot_loop():
                 tg_send(f"✅ תיקון {mclose.group(1)} סומן כסגור.", keyboard=True)
             elif text in ("/start", "תפריט", "/menu"):
                 tg_menu()
+            elif text == B_TEAM:
+                tg_send(msg_team(), keyboard=True)
             elif text == B_ASK:
                 pending = "ai"
                 tg_send("🤖 כתוב או הקלט שאלה חופשית — אעביר אותה ל-Claude.\nכדי לשמור כלל קבוע: כתוב „כלל: …”")
