@@ -1753,6 +1753,24 @@ def team_mark_done(rid):
     return hit
 
 
+def drive_push(e):
+    """Write a team report straight into the Drive document (Apps Script web app)."""
+    url = (options().get("drive_webhook") or "").strip()
+    if not url:
+        return
+    for _ in range(3):
+        try:
+            r = requests.post(url, json={k: e.get(k) for k in ("id", "time", "kind", "who", "text", "photo", "barcode")},
+                              timeout=40)
+            ok = r.ok and '"ok":true' in r.text.replace(" ", "")
+            log(f"drive push #{e.get('id')}: {'ok' if ok else r.status_code}")
+            if ok:
+                return
+        except Exception as ex:
+            log(f"drive push: {type(ex).__name__}")
+        time.sleep(10)
+
+
 def team_save(kind, who, text, photo=None):
     e = {"time": now().strftime("%d.%m.%Y %H:%M"), "kind": T_KINDS[kind], "who": who, "text": text or "",
          "photo": bool(photo)}
@@ -1766,6 +1784,7 @@ def team_save(kind, who, text, photo=None):
             e["barcode"] = codes[0]
     e = dict(e)
     team_reports(add=e)
+    threading.Thread(target=drive_push, args=(dict(e),), daemon=True).start()
     head = {T_DEFECT: "⚠️ צוות רנלי — מוצר תקול / החזרה", T_WAITING: "⏳ צוות רנלי — לקוח מחכה למוצר",
             T_ASKED: "🙋 צוות רנלי — לקוח ביקש מוצר שאין", T_MISSING: "📦 צוות רנלי — פריט חסר",
             T_NOTE: "📝 צוות רנלי — הערה כללית"}[kind]
