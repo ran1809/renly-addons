@@ -474,6 +474,18 @@ def do_job(job):
         os.chmod(TG_FILE, 0o600)
         status("telegram configured", name)
         return
+    if name == "team_check":
+        tok = (options().get("team_bot_token") or "").strip()
+        if not tok:
+            log("team bot: no token set")
+        else:
+            try:
+                me = requests.get(f"https://api.telegram.org/bot{tok}/getMe", timeout=20).json()
+                log(f"team bot: ok={me.get('ok')} username=@{(me.get('result') or {}).get('username')}")
+            except Exception as e:
+                log(f"team bot check failed: {type(e).__name__}")
+        status("idle", name)
+        return
     if name == "tg_test":
         tg_send(job.get("text", "בדיקה"))
         status("idle", name)
