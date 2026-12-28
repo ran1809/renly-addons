@@ -1664,7 +1664,7 @@ def ai_thread(q, voice=False):
     threading.Thread(target=ai_answer, args=(q, voice), daemon=True).start()
 
 
-def voice_thread(m):
+def voice_thread(m, order=False):
     def run():
         fid = (m.get("voice") or m.get("audio") or {}).get("file_id")
         try:
@@ -1678,7 +1678,14 @@ def voice_thread(m):
             return
         tg_send(f"🎙️ שמעתי: „{text}”")
         mr = RULE_RE.match(text)
-        if mr:
+        if order or ORDER_RE.match(text):
+            q = ORDER_RE.sub("", text).strip(" .,")
+            if q:
+                tg_send("🔍 מחפש בקופה כדי להוסיף להזמנה…")
+                jobs.put({"job": "bot", "cmd": "order", "q": q})
+            else:
+                tg_send(ORDER_HELP)
+        elif mr:
             add_rule(mr.group(1))
             tg_send(f"📌 נשמר ככלל קבוע:\n{mr.group(1).strip()}", keyboard=True)
         else:
@@ -2327,7 +2334,7 @@ ORDER_DOC_URL = f"https://docs.google.com/document/d/{ORDER_DOC_ID}/edit"
 ODOC_FIELDS = ("revisionId,body(content(startIndex,endIndex,paragraph(elements(startIndex,endIndex,textRun(content))),"
                "table(tableRows(tableCells(startIndex,endIndex,content(startIndex,endIndex,"
                "paragraph(elements(startIndex,endIndex,textRun(content)))))))))")
-ORDER_HELP = ("➕ הוספה לרשימת ההזמנות — כתוב שם מוצר או ברקוד, או צלם את הברקוד 📷\n"
+ORDER_HELP = ("➕ הוספה לרשימת ההזמנות — כתוב או הקלט 🎙️ שם מוצר או ברקוד, או צלם את הברקוד 📷\n"
               "אפשר להוסיף כמות: „x3”, „3 יח׳” או „כמות 3” (בלי כמות = 1).\n"
               "דוגמה: כבל טייפ סי לבן x3\n"
               "אחרי זה תבחר ספק ותאשר — ורק אז זה נכנס לרשימה.")
@@ -2688,7 +2695,7 @@ def tg_menu():
 
 ALL_BUTTONS = {B_SALES, B_RETURNS, B_COST, B_STOCK, B_DEVICES, B_LAB, B_GENERAL, B_STAFF, B_COMPARE, B_LOW, B_ALERTS, B_ASK, B_TEAM, B_INVOICE, B_ORDER}
 INV_RE = re.compile(r"^\s*(?:שחזור|חשבונית)\s*[:\-]?\s*")
-ORDER_RE = re.compile(r"^\s*(?:הוסף|תוסיף)\s+(?:להזמנה|לרשימה)\s*[:\-]?\s*")
+ORDER_RE = re.compile(r"^\s*(?:תוסיף|הוסף|תכניס|להוסיף)\s+(?:לרשימת\s+ה?הזמנות|לרשימה|להזמנה|להזמנות)\s*[:,\-.]?\s*")
 
 
 def bot_loop():
@@ -2768,7 +2775,7 @@ def bot_loop():
             text = (m.get("text") or "").strip()
             if not text and (m.get("voice") or m.get("audio")):
                 tg_send("🎙️ קיבלתי הקלטה, מתמלל…")
-                voice_thread(m)
+                voice_thread(m, order=pending == "order")
                 pending = None
                 continue
             if not text and (m.get("photo") or m.get("document")):
