@@ -971,7 +971,7 @@ MENU_KEYBOARD = {"keyboard": [[B_SALES, B_RETURNS], [B_COST, B_STOCK], [B_DEVICE
                               [B_GENERAL, B_STAFF], [B_COMPARE, B_LOW], [B_TEAM, B_ASK], [B_ALERTS]],
                  "resize_keyboard": True, "is_persistent": True}
 
-ALERTS_TEXT = """🔔 התראות מיידיות שנשלחות אליך (כל 20 דקות בשעות הפתיחה):
+ALERTS_TEXT = """🔔 ההתראות שלך — הבוט בודק את הקופה כל 20 דקות בשעות הפתיחה, ושולח הודעה רק כשקורה אחד מאלה:
 
 1. 🧾 מכירה על קוד "כללי" — עם קישור למילוי עלות.
 2. 🔧 תיקון חדש נפתח במודול התיקונים — לקוח, דגם, תקלה, מחיר שסוכם, מי פתח.
