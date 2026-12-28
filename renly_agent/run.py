@@ -474,6 +474,11 @@ def do_job(job):
         os.chmod(TG_FILE, 0o600)
         status("telegram configured", name)
         return
+    if name == "team_done":   # waiting customers Ran marked in the Drive doc
+        for rid in job.get("ids", []):
+            team_mark_done(rid)
+        status("idle", name)
+        return
     if name == "team_check":
         tok = (options().get("team_bot_token") or "").strip()
         if not tok:
