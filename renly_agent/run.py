@@ -622,6 +622,10 @@ def tg_send(text, keyboard=False, inline=None):
     if not c.get("token") or not c.get("chat_id"):
         log("telegram not configured")
         return False
+    try:
+        OUT_LOG.append(f"[{now().strftime('%d/%m %H:%M')}] {text[:1500]}")
+    except Exception:
+        pass
     ok = True
     parts = [text[i:i + 3900] for i in range(0, len(text), 3900)] or [""]
     for part in parts:
@@ -944,8 +948,9 @@ B_STAFF = "👥 מי בעבודה"
 B_COMPARE = "📊 מול שבוע שעבר"
 B_LOW = "⚠️ חסר במלאי"
 B_ALERTS = "🔔 ההתראות שלי"
+B_ASK = "🤖 שאל את Claude"
 MENU_KEYBOARD = {"keyboard": [[B_SALES, B_RETURNS], [B_COST, B_STOCK], [B_DEVICES, B_LAB],
-                              [B_GENERAL, B_STAFF], [B_COMPARE, B_LOW], [B_ALERTS]],
+                              [B_GENERAL, B_STAFF], [B_COMPARE, B_LOW], [B_ASK, B_ALERTS]],
                  "resize_keyboard": True, "is_persistent": True}
 
 ALERTS_TEXT = """🔔 התראות מיידיות שנשלחות אליך (כל 20 דקות בשעות הפתיחה):
@@ -957,6 +962,9 @@ ALERTS_TEXT = """🔔 התראות מיידיות שנשלחות אליך (כל 
 5. 🌙 בסוף היום — רשימת התיקונים שעדיין פתוחים למחר.
 
 🔎 חיפוש מוצר: כותבים שם/ברקוד, או שולחים תמונה של הברקוד.
+
+🤖 שאלה חופשית ל-Claude: כפתור "שאל את Claude", או שאלה עם סימן שאלה, או מתחילים ב"קלוד". אפשר גם הודעה קולית 🎙️.
+📌 כלל קבוע: כותבים „כלל: …” והוא נשמר.
 
 כדי לסגור תיקון מהרשימות שלי: כפתור "✅ סגור" מתחת להודעה, או לכתוב: סגור 101201894
 
@@ -1439,6 +1447,185 @@ BOT_COMMANDS = {B_SALES: msg_sales, B_RETURNS: msg_returns, B_DEVICES: msg_devic
                 B_COMPARE: msg_compare, B_LOW: msg_low}
 
 
+
+# ---------------------------------------------------------------- free questions to Claude (via HA ai_task)
+import collections
+import subprocess
+OUT_LOG = collections.deque(maxlen=15)          # last messages the bot sent (reports, alerts)
+RULES_FILE = "/data/bot_rules.md"
+HIST_FILE = "/data/ai_history.json"
+USAGE_FILE = "/data/ai_usage.json"
+AI_ENTITY = "ai_task.claude_ai_task"
+STT_ENTITY = "stt.home_assistant_link"
+AI_RE = re.compile(r"^\s*(קלוד|claude|שאלה)\s*[:,]?\s*", re.I)
+RULE_RE = re.compile(r"^\s*כלל\s*[:\-]\s*(.+)$", re.S)
+
+AI_PROMPT = """אתה העוזר של רן, הבעלים של רנלי סלולר — חנות סלולר ואביזרים באשקלון. הוא כותב או מקליט לך בטלגרם.
+ענה תמיד בעברית, קצר וברור (זה מסך טלפון), בלי כותרות ובלי Markdown.
+אין לך גישה לביצוע פעולות: אתה לא משנה דבר בקופה, לא שולח הודעות לאף אחד ולא מזמין. אם רן מבקש פעולה —
+תגיד בקצרה שאת זה עושים בצ'אט עם Claude באפליקציה, ותנסח לו משפט אחד שאפשר להעתיק לשם.
+אם הבקשה היא רק לחפש מוצר / מחיר עלות / מלאי של מוצר מסוים — החזר שורה אחת בלבד: SEARCH: <שם או ברקוד>
+אם רן אומר משהו שנשמע כמו כלל קבוע לעבודה (״מעכשיו…״, ״תמיד…״, ״אף פעם…״) — ענה, ובסוף הוסף שורה: RULE: <הכלל בניסוח קצר>
+אל תמציא מספרים. אם נתון לא מופיע בהודעות האחרונות של הבוט למטה — תגיד שאין לך אותו כאן ושאפשר ללחוץ על הכפתור המתאים בתפריט.
+
+הכללים הקבועים של רנלי:
+{rules}
+
+ההודעות האחרונות שהבוט שלח לרן (דוחות והתראות):
+{outlog}
+
+השיחה האחרונה ביניכם:
+{hist}
+
+ההודעה החדשה של רן:
+{q}"""
+
+
+def ai_limit():
+    try:
+        return int(options().get("ai_monthly_limit", 300))
+    except Exception:
+        return 300
+
+
+def ai_usage(add=0):
+    month = now().strftime("%Y-%m")
+    try:
+        u = json.load(open(USAGE_FILE))
+    except Exception:
+        u = {}
+    if u.get("month") != month:
+        u = {"month": month, "count": 0}
+    if add:
+        u["count"] += add
+        json.dump(u, open(USAGE_FILE, "w"))
+    return u["count"]
+
+
+def rules_text():
+    try:
+        return open(RULES_FILE, encoding="utf-8").read().strip() or "(אין עדיין)"
+    except Exception:
+        return "(אין עדיין)"
+
+
+def add_rule(rule):
+    rule = rule.strip()
+    with open(RULES_FILE, "a", encoding="utf-8") as f:
+        f.write(f"- {rule} ({now().strftime('%d.%m.%Y')})\n")
+    publish("bot_rules", len(rules_text().splitlines()), {"rules": rules_text()[-15000:]})
+
+
+def ai_hist(add=None):
+    try:
+        h = json.load(open(HIST_FILE))
+    except Exception:
+        h = []
+    if add:
+        h = (h + [add])[-12:]
+        json.dump(h, open(HIST_FILE, "w"), ensure_ascii=False)
+    return h
+
+
+def ha_ai(prompt):
+    r = requests.post(f"{HA_API}/services/ai_task/generate_data?return_response",
+                      headers={"Authorization": f"Bearer {TOKEN}"},
+                      json={"task_name": "renly_bot", "entity_id": AI_ENTITY, "instructions": prompt},
+                      timeout=120)
+    r.raise_for_status()
+    return (r.json().get("service_response") or {}).get("data") or ""
+
+
+def tg_file_bytes(fid):
+    c = tg_conf()
+    r = requests.get(f"https://api.telegram.org/bot{c['token']}/getFile", params={"file_id": fid}, timeout=20)
+    path = r.json().get("result", {}).get("file_path")
+    if not path:
+        return None
+    return requests.get(f"https://api.telegram.org/file/bot{c['token']}/{path}", timeout=60).content
+
+
+def transcribe(ogg):
+    """Voice note (ogg/opus) -> Hebrew text through Home Assistant's speech-to-text."""
+    wav = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", "pipe:0", "-ac", "1", "-ar", "16000",
+                          "-f", "s16le", "pipe:1"], input=ogg, capture_output=True, timeout=60).stdout
+    if not wav:
+        raise RuntimeError("ffmpeg")
+    r = requests.post(f"{HA_API}/stt/{STT_ENTITY}",
+                      headers={"Authorization": f"Bearer {TOKEN}",
+                               "X-Speech-Content": "format=wav; codec=pcm; sample_rate=16000; bit_rate=16; channel=1; language=he-IL",
+                               "Transfer-Encoding": "chunked"},
+                      data=iter([wav[i:i + 32000] for i in range(0, len(wav), 32000)]), timeout=60)
+    j = r.json() if r.ok else {}
+    if j.get("result") != "success":
+        raise RuntimeError(f"stt {r.status_code} {str(j)[:100]}")
+    return (j.get("text") or "").strip()
+
+
+def ai_answer(q, voice=False):
+    if ai_usage() >= ai_limit():
+        tg_send(f"⛔ הגעת למגבלה של {ai_limit()} שאלות ל-Claude החודש. אפשר לשנות אותה בהגדרות התוסף (ai_monthly_limit).", keyboard=True)
+        return
+    hist = "\n".join(f"רן: {h['q']}\nאתה: {h['a']}" for h in ai_hist()) or "(אין)"
+    prompt = AI_PROMPT.format(rules=rules_text()[-8000:], outlog="\n\n".join(OUT_LOG) or "(אין)",
+                              hist=hist[-6000:], q=q)
+    try:
+        ans = ha_ai(prompt).strip()
+        ai_usage(1)
+    except Exception as e:
+        log(f"ai: {e}")
+        tg_send("😕 Claude לא זמין כרגע. נסה שוב עוד דקה.", keyboard=True)
+        return
+    m = re.match(r"^\s*SEARCH:\s*(.+)$", ans)
+    if m:
+        tg_send(f"⏳ מחפש \"{m.group(1).strip()}\" בקופה…")
+        jobs.put({"job": "bot", "cmd": "search", "q": m.group(1).strip(), "cost": True})
+        return
+    rules = re.findall(r"^\s*RULE:\s*(.+)$", ans, re.M)
+    ans = re.sub(r"^\s*RULE:.*$", "", ans, flags=re.M).strip()
+    ai_hist({"q": q[:800], "a": ans[:800]})
+    inline = None
+    if rules:
+        PENDING_RULES[:] = rules[:1]
+        ans += f"\n\n📌 לשמור ככלל קבוע?\n„{rules[0]}”"
+        inline = {"inline_keyboard": [[{"text": "✅ כן, שמור כלל", "callback_data": "rule:yes"},
+                                       {"text": "לא", "callback_data": "rule:no"}]]}
+    tg_send(("🎙️ " if voice else "🤖 ") + ans, keyboard=inline is None, inline=inline)
+
+
+PENDING_RULES = []
+
+
+def ai_thread(q, voice=False):
+    threading.Thread(target=ai_answer, args=(q, voice), daemon=True).start()
+
+
+def voice_thread(m):
+    def run():
+        fid = (m.get("voice") or m.get("audio") or {}).get("file_id")
+        try:
+            text = transcribe(tg_file_bytes(fid))
+        except Exception as e:
+            log(f"voice: {e}")
+            tg_send("😕 לא הצלחתי להבין את ההקלטה. נסה שוב, או כתוב את השאלה.", keyboard=True)
+            return
+        if not text:
+            tg_send("🎙️ לא שמעתי מילים בהקלטה. נסה שוב קרוב יותר לטלפון.", keyboard=True)
+            return
+        tg_send(f"🎙️ שמעתי: „{text}”")
+        mr = RULE_RE.match(text)
+        if mr:
+            add_rule(mr.group(1))
+            tg_send(f"📌 נשמר ככלל קבוע:\n{mr.group(1).strip()}", keyboard=True)
+        else:
+            ai_answer(text, voice=True)
+    threading.Thread(target=run, daemon=True).start()
+
+
+def looks_like_question(text):
+    return "?" in text or len(text.split()) >= 6
+
+
 def bot_job(c, job):
     cmd = job.get("cmd")
     try:
@@ -1493,6 +1680,15 @@ def bot_loop():
                     hide_repairs([num])
                     tg_api("answerCallbackQuery", callback_query_id=cq["id"], text=f"תיקון {num} הוסר מהרשימה")
                     tg_send(f"✅ תיקון {num} סומן כסגור — לא יופיע יותר ברשימות ובסיכום סוף היום.\n(בקופה עצמה הוא לא השתנה.)")
+                elif str(cq.get("from", {}).get("id")) == str(conf.get("chat_id")) and \
+                        str(cq.get("data", "")).startswith("rule:"):
+                    if cq["data"] == "rule:yes" and PENDING_RULES:
+                        add_rule(PENDING_RULES[0])
+                        tg_api("answerCallbackQuery", callback_query_id=cq["id"], text="נשמר")
+                        tg_send(f"📌 נשמר ככלל קבוע:\n{PENDING_RULES[0]}", keyboard=True)
+                    else:
+                        tg_api("answerCallbackQuery", callback_query_id=cq["id"], text="לא נשמר")
+                    PENDING_RULES.clear()
                 else:
                     tg_api("answerCallbackQuery", callback_query_id=cq.get("id"))
                 continue
@@ -1500,6 +1696,11 @@ def bot_loop():
             if str(m.get("chat", {}).get("id")) != str(conf.get("chat_id")):
                 continue
             text = (m.get("text") or "").strip()
+            if not text and (m.get("voice") or m.get("audio")):
+                tg_send("🎙️ קיבלתי הקלטה, מתמלל…")
+                voice_thread(m)
+                pending = None
+                continue
             if not text and (m.get("photo") or m.get("document")):
                 try:
                     data = tg_photo_bytes(m)
@@ -1523,6 +1724,16 @@ def bot_loop():
                 tg_send(f"✅ תיקון {mclose.group(1)} סומן כסגור.", keyboard=True)
             elif text in ("/start", "תפריט", "/menu"):
                 tg_menu()
+            elif text == B_ASK:
+                pending = "ai"
+                tg_send("🤖 כתוב או הקלט שאלה חופשית — אעביר אותה ל-Claude.\nכדי לשמור כלל קבוע: כתוב „כלל: …”")
+            elif RULE_RE.match(text):
+                add_rule(RULE_RE.match(text).group(1))
+                tg_send(f"📌 נשמר ככלל קבוע:\n{RULE_RE.match(text).group(1).strip()}", keyboard=True)
+            elif pending == "ai" or AI_RE.match(text) or (pending is None and looks_like_question(text)):
+                pending = None
+                tg_send("🤖 שואל את Claude…")
+                ai_thread(AI_RE.sub("", text) or text)
             elif text == B_ALERTS:
                 tg_send(ALERTS_TEXT, keyboard=True)
             elif text in (B_COST, B_STOCK):
