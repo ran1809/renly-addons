@@ -277,6 +277,20 @@ class CashOnTab:
 
     def pdf_text(self, wait=40):
         """Fetch the blob PDF shown in the report iframe and return its text."""
+        self.pdf_bytes(wait)
+        import resource
+        import subprocess
+
+        def limit():
+            resource.setrlimit(resource.RLIMIT_AS, (500 * 1024 * 1024,) * 2)
+        out = subprocess.run(["pdftotext", "-layout", "-enc", "UTF-8", "/tmp/report.pdf", "-"],
+                             capture_output=True, timeout=90, preexec_fn=limit)
+        text = out.stdout.decode("utf-8", "replace")
+        log(f"report text {len(text)} chars")
+        return text
+
+    def pdf_bytes(self, wait=40):
+        """Fetch the blob PDF shown in the report iframe; also saved to /tmp/report.pdf."""
         p = self.page
         deadline = time.time() + wait
         src = None
@@ -302,16 +316,7 @@ class CashOnTab:
         log(f"report PDF {len(data) // 1024} KB")
         with open("/tmp/report.pdf", "wb") as f:
             f.write(data)
-        import resource
-        import subprocess
-
-        def limit():
-            resource.setrlimit(resource.RLIMIT_AS, (500 * 1024 * 1024,) * 2)
-        out = subprocess.run(["pdftotext", "-layout", "-enc", "UTF-8", "/tmp/report.pdf", "-"],
-                             capture_output=True, timeout=90, preexec_fn=limit)
-        text = out.stdout.decode("utf-8", "replace")
-        log(f"report text {len(text)} chars")
-        return text
+        return data
 
 
 def fix_rtl(text):
@@ -991,8 +996,9 @@ B_LOW = "⚠️ חסר במלאי"
 B_ALERTS = "🔔 ההתראות שלי"
 B_ASK = "🤖 שאל את Claude"
 B_TEAM = "👥 דיווחי צוות"
+B_INVOICE = "🧾 שחזור חשבונית"
 MENU_KEYBOARD = {"keyboard": [[B_SALES, B_RETURNS], [B_COST, B_STOCK], [B_DEVICES, B_LAB],
-                              [B_GENERAL, B_STAFF], [B_COMPARE, B_LOW], [B_TEAM, B_ASK], [B_ALERTS]],
+                              [B_GENERAL, B_STAFF], [B_COMPARE, B_LOW], [B_TEAM, B_ASK], [B_INVOICE, B_ALERTS]],
                  "resize_keyboard": True, "is_persistent": True}
 
 ALERTS_TEXT = """🔔 ההתראות שלך — הבוט בודק את הקופה כל 20 דקות בשעות הפתיחה, ושולח הודעה רק כשקורה אחד מאלה:
@@ -1691,6 +1697,7 @@ T_ASKED = "🙋 לקוח ביקש מוצר שאין"
 T_WAITING = "⏳ לקוח מחכה למוצר"
 T_DEFECT = "⚠️ מוצר תקול / החזרה"
 T_NOTE = "📝 הערה כללית"
+T_INVOICE = "🧾 שחזור חשבונית"
 T_KINDS = {T_MISSING: "פריט חסר", T_ASKED: "לקוח ביקש — אין אצלנו", T_WAITING: "לקוח מחכה למוצר", T_DEFECT: "מוצר תקול / החזרה", T_NOTE: "הערה כללית"}
 T_HINT = {T_MISSING: "📦 כתוב את שם המוצר, או צלם אותו / את הברקוד. אפשר גם הקלטה.",
           T_ASKED: "🙋 מה הלקוח ביקש? כתוב, צלם או הקלט.",
@@ -1698,7 +1705,7 @@ T_HINT = {T_MISSING: "📦 כתוב את שם המוצר, או צלם אותו /
           T_DEFECT: "⚠️ איזה מוצר, מה הבעיה, ומאיזה ספק אם ידוע. אפשר לצלם.",
           T_NOTE: "📝 כתוב לרן כל דבר — הערה, בקשה, משהו שקרה. אפשר גם לצלם או להקליט."}
 T_STAFF = ["אביחי", "רן"]
-TEAM_KB = {"keyboard": [[T_MISSING, T_ASKED], [T_WAITING, T_DEFECT], [T_NOTE]], "resize_keyboard": True, "is_persistent": True}
+TEAM_KB = {"keyboard": [[T_MISSING, T_ASKED], [T_WAITING, T_DEFECT], [T_NOTE, T_INVOICE]], "resize_keyboard": True, "is_persistent": True}
 
 
 def team_tok():
@@ -1991,6 +1998,19 @@ def team_loop():
                 elif text.startswith("/start"):
                     team_send(chat, "הבוט הזה פועל רק מהטלפון של רנלי.", kb=None)
                 continue
+            if INV_RE.match(text) and INV_RE.sub("", text).strip():
+                team_send(chat, "🔍 מחפש חשבונית בקופה…")
+                jobs.put({"job": "bot", "cmd": "invoice", "q": INV_RE.sub("", text).strip(), "to": "team", "chat": chat})
+                continue
+            if text == T_INVOICE:
+                flow[chat] = {"kind": "inv"}
+                team_send(chat, INV_HELP)
+                continue
+            if (flow.get(chat) or {}).get("kind") == "inv" and text and text not in T_KINDS:
+                flow.pop(chat, None)
+                team_send(chat, "🔍 מחפש חשבונית בקופה…")
+                jobs.put({"job": "bot", "cmd": "invoice", "q": text, "to": "team", "chat": chat})
+                continue
             if text in T_KINDS:
                 flow[chat] = {"kind": text}
                 team_send(chat, "מי מדווח?", inline={"inline_keyboard": [[{"text": n, "callback_data": f"who:{n}"} for n in T_STAFF]]})
@@ -2051,9 +2071,253 @@ def msg_team(days=7):
     return text
 
 
+# ---------------------------------------------------------------- invoice copies search (both bots)
+INV_HELP = ("🧾 שחזור חשבונית — כתוב מה אתה יודע, אפשר לשלב כמה:\n"
+            "• מספר חשבונית — 100119238\n"
+            "• 4 ספרות אשראי — אשראי 1234\n"
+            "• סכום — סכום 350 (או ₪350)\n"
+            "• תאריך — 28.12 (או 28.12-30.12)\n"
+            "• שם לקוח — לקוח כהן\n"
+            "• הערה / מספר סידורי / IMEI — הערה 356789...\n"
+            "• עובד — עובד אביחי\n"
+            "דוגמה: אשראי 4417 סכום 350\n"
+            "אחזיר את החשבונית כ-PDF.")
+DATE_RE = re.compile(r"(?<!\d)(\d{1,2})[./](\d{1,2})(?:[./](\d{2,4}))?(?!\d)")
+
+
+def parse_inv_query(q):
+    q = q.strip()
+    f = {}
+    m = re.search(r"(?:אשראי|כרטיס|ספרות)\D{0,8}(\d{4})(?!\d)", q)
+    if m:
+        f["card"] = m.group(1); q = q.replace(m.group(0), " ")
+    m = re.search(r"(?:סכום|₪)\s*([\d,]+(?:\.\d+)?)|([\d,]+(?:\.\d+)?)\s*(?:₪|ש\"ח|שח)", q)
+    if m:
+        f["amount"] = float((m.group(1) or m.group(2)).replace(",", "")); q = q.replace(m.group(0), " ")
+    m = re.search(r"(?:הערה|סידורי|imei|IMEI)\s*[:\-]?\s*(\S+)", q)
+    if m:
+        f["note"] = m.group(1); q = q.replace(m.group(0), " ")
+    m = re.search(r"עובד\s+(\S+)", q)
+    if m:
+        f["employee"] = m.group(1); q = q.replace(m.group(0), " ")
+    m = re.search(r"לקוח\s+(.+)$", q)
+    if m:
+        f["name"] = m.group(1).strip(); q = q.replace(m.group(0), " ")
+    ds = list(DATE_RE.finditer(q))
+    if ds:
+        y = now().year
+        def d_(x):
+            yy = int(x.group(3) or y)
+            yy = yy + 2000 if yy < 100 else yy
+            return dt.date(yy, int(x.group(2)), int(x.group(1)))
+        try:
+            f["from"] = d_(ds[0]); f["to"] = d_(ds[-1])
+        except ValueError:
+            pass
+        for x in ds:
+            q = q.replace(x.group(0), " ")
+    m = re.search(r"(?<!\d)(\d{9,12})(?!\d)", q)
+    if m and not f.get("note"):
+        f["doc"] = m.group(1); q = q.replace(m.group(0), " ")
+    m = re.search(r"(?<![\d.])(\d{4})(?![\d.])", q)
+    if m and "card" not in f:
+        f["card"] = m.group(1); q = q.replace(m.group(0), " ")
+    m = re.search(r"(?<![\d.])(\d{2,6}(?:\.\d+)?)(?![\d.])", q)
+    if m and "amount" not in f:
+        f["amount"] = float(m.group(1)); q = q.replace(m.group(0), " ")
+    rest = re.sub(r"\s+", " ", q).strip()
+    if rest and not f.get("name") and not f.get("note"):
+        # a long alnum token looks like a serial; words look like a customer name
+        if re.fullmatch(r"[A-Za-z0-9\-]{6,}", rest):
+            f["note"] = rest
+        else:
+            f["name"] = rest
+    return f
+
+
+def _copies_field(p, label, value):
+    box = p.locator(f"h4:text-is('{label}')").locator("xpath=..").locator("input").first
+    box.fill(value)
+    box.press("Enter")
+
+
+def _num(s):
+    try:
+        return float(str(s).replace(",", "").strip() or 0)
+    except ValueError:
+        return 0.0
+
+
+def invoice_search(c, f, max_pages=6):
+    """Read-only: find invoices in העתקי מסמך. Returns (matches, scanned_note)."""
+    p = c.page
+    c.home()
+    c.menu("מסמכים")
+    c.tab("העתקי מסמך")
+    time.sleep(3)
+    days = 3
+    if f.get("from"):
+        days = (now().date() - f["from"]).days + 1
+    elif f.get("doc") or f.get("note") or f.get("name"):
+        days = 365
+    elif f.get("card") or f.get("amount") or f.get("employee"):
+        days = 30
+    radio = next(d for d in (3, 30, 90, 365) if d >= min(days, 365))
+    c.click(f"{radio} ימים אחרונים")
+    time.sleep(2.5)
+    if f.get("doc"):
+        _copies_field(p, "מספר מסמך", f["doc"])
+    elif f.get("note"):
+        _copies_field(p, "הערה בשורת המסמך", f["note"])
+    elif f.get("name"):
+        _copies_field(p, "שם לקוח / ספק", f["name"])
+    time.sleep(3.5)
+    rows = []
+    for _ in range(max_pages):
+        for tr in p.locator("tr[data-row-key]").all():
+            cells = [x.strip() for x in tr.locator("td").all_inner_texts()]
+            if len(cells) < 10:
+                continue
+            rows.append({"key": tr.get_attribute("data-row-key") or "", "date": cells[2], "name": cells[4],
+                         "type": cells[5], "doc": cells[6], "total": cells[8], "employee": cells[9]})
+        nxt = p.locator("li.ant-pagination-next:not(.ant-pagination-disabled)")
+        if nxt.count() == 0:
+            break
+        nxt.first.click()
+        time.sleep(2.5)
+    rows = [r for r in rows if "חשבונית" in r["type"] or "קבלה" in r["type"] or "זיכוי" in r["type"]]
+    if f.get("from"):
+        def rd(r):
+            try:
+                return dt.datetime.strptime(r["date"][:10], "%d/%m/%Y").date()
+            except ValueError:
+                return None
+        rows = [r for r in rows if rd(r) and f["from"] <= rd(r) <= f.get("to", f["from"])]
+    if f.get("amount") is not None:
+        rows = [r for r in rows if abs(abs(_num(r["total"])) - f["amount"]) < 0.51]
+    if f.get("employee"):
+        rows = [r for r in rows if f["employee"] in r["employee"]]
+    note = ""
+    if f.get("card"):
+        cand, rows = rows[:20], []
+        if len(cand) == 20:
+            note = "בדקתי את 20 החשבוניות האחרונות שמתאימות. אם לא מצאתי — הוסף סכום או תאריך."
+        pat = re.compile(rf"(?<!\d){f['card']}(?!\d)")
+        if cand:
+            _copies_open(c)
+        for r in cand:
+            try:
+                data = _pdf_for(c, r["doc"])
+            except Exception as e:
+                log(f"card scan {r['doc']}: {type(e).__name__}")
+                data = None
+            if data and pat.search(_pdf_plain(data)):
+                r["_pdf"] = data
+                rows.append(r)
+    return rows, note
+
+
+def _copies_open(c, radio=365):
+    c.home()
+    c.menu("מסמכים")
+    c.tab("העתקי מסמך")
+    time.sleep(3)
+    c.click(f"{radio} ימים אחרונים")
+    time.sleep(2)
+
+
+def _pdf_for(c, doc):
+    """On the open copies screen: search one document number and return its PDF bytes."""
+    p = c.page
+    _copies_field(p, "מספר מסמך", doc)
+    time.sleep(3)
+    loc = p.locator(f"tr[data-row-key^='{doc}#'] .anticon-file-pdf")
+    if loc.count() == 0:
+        return None
+    p.evaluate("() => document.querySelectorAll('iframe').forEach(f => { if ((f.src||'').startsWith('blob:')) f.removeAttribute('src'); })")
+    loc.first.click()
+    time.sleep(1.5)
+    data = c.pdf_bytes(wait=25)
+    p.keyboard.press("Escape")
+    time.sleep(1)
+    return data
+
+
+def _pdf_plain(data):
+    import subprocess
+    with open("/tmp/inv.pdf", "wb") as fh:
+        fh.write(data)
+    out = subprocess.run(["pdftotext", "-layout", "-enc", "UTF-8", "/tmp/inv.pdf", "-"], capture_output=True, timeout=60)
+    return re.sub("[\u200e\u200f\u202a-\u202e]", "", out.stdout.decode("utf-8", "replace"))
+
+
+def invoice_pdf(c, doc):
+    _copies_open(c)
+    return _pdf_for(c, doc)
+
+
+def send_doc(token, chat, data, name, caption=""):
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{token}/sendDocument",
+                          data={"chat_id": chat, "caption": caption[:1000]},
+                          files={"document": (name, data, "application/pdf")}, timeout=60)
+        log(f"send doc: {r.status_code}")
+        return r.ok
+    except Exception as e:
+        log(f"send doc: {type(e).__name__}")
+        return False
+
+
+def inv_job(c, job):
+    """Search invoice copies and reply to Ran's bot or the team bot with PDFs."""
+    to_team = job.get("to") == "team"
+    if to_team:
+        tok, chat = team_tok(), job.get("chat")
+        say = lambda t: team_send(chat, t)
+    else:
+        conf = tg_conf()
+        tok, chat = conf.get("token"), conf.get("chat_id")
+        say = lambda t: tg_send(t, keyboard=True)
+    f = parse_inv_query(job.get("q", ""))
+    if not f:
+        say(INV_HELP)
+        return
+    try:
+        rows, note = invoice_search(c, f)
+    except Exception as e:
+        log(traceback.format_exc())
+        say(f"😕 לא הצלחתי לחפש בקופה ({str(e)[:100]}). נסה שוב עוד דקה.")
+        return
+    if job.get("dry"):
+        publish("invoice_search", f"{len(rows)} found", {"query": job.get("q"), "filters": {k: str(v) for k, v in f.items()},
+                                                          "rows": [{k: v for k, v in r.items() if k != "_pdf"} for r in rows[:30]], "note": note})
+        return
+    if not rows:
+        say("🔍 לא מצאתי חשבונית שמתאימה." + (f"\n{note}" if note else "") + "\nנסה להוסיף סכום / תאריך, או כתוב „שחזור” לעזרה.")
+        return
+    if len(rows) > 3:
+        lines = [f"• {r['doc']} — {r['date']} — ₪{r['total']}" + (f" — {r['name']}" if r['name'] and r['name'] != '0' else "")
+                 for r in rows[:15]]
+        say(f"🔍 מצאתי {len(rows)} חשבוניות. כתוב „שחזור” + המספר של מה שאתה צריך ואשלח PDF:\n" + "\n".join(lines)
+            + (f"\n…ועוד {len(rows) - 15}" if len(rows) > 15 else ""))
+        return
+    for r in rows:
+        try:
+            data = r.pop("_pdf", None) or invoice_pdf(c, r["doc"])
+        except Exception as e:
+            log(f"invoice pdf: {e}")
+            data = None
+        cap = f"🧾 {r['type']} {r['doc']}\n{r['date']} — ₪{r['total']}" + (f" — {r['name']}" if r['name'] and r['name'] != '0' else "")
+        if not data or not send_doc(tok, chat, data, f"{r['doc']}.pdf", cap):
+            say(cap + "\n😕 לא הצלחתי להוריד את ה-PDF.")
+
+
 def bot_job(c, job):
     cmd = job.get("cmd")
     try:
+        if cmd == "invoice":
+            inv_job(c, job)
+            return
         if cmd == "search":
             text = msg_search(c, job.get("q", ""), with_cost=job.get("cost", True))
         else:
@@ -2069,6 +2333,10 @@ def bot_job(c, job):
 
 def tg_menu():
     tg_send("📋 התפריט של רנלי — לחץ על כפתור.\nכדי לחפש מוצר אפשר גם פשוט לכתוב את השם או הברקוד.", keyboard=True)
+
+
+ALL_BUTTONS = {B_SALES, B_RETURNS, B_COST, B_STOCK, B_DEVICES, B_LAB, B_GENERAL, B_STAFF, B_COMPARE, B_LOW, B_ALERTS, B_ASK, B_TEAM, B_INVOICE}
+INV_RE = re.compile(r"^\s*(?:שחזור|חשבונית)\s*[:\-]?\s*")
 
 
 def bot_loop():
@@ -2172,6 +2440,17 @@ def bot_loop():
                     tg_send(mt[0], inline=mt[1])
                 else:
                     tg_send(mt, keyboard=True)
+            elif text == B_INVOICE:
+                pending = "inv"
+                tg_send(INV_HELP)
+            elif (pending == "inv" and text not in ALL_BUTTONS) or INV_RE.match(text):
+                pending = None
+                q = INV_RE.sub("", text).strip()
+                if not q:
+                    tg_send(INV_HELP)
+                else:
+                    tg_send(f"🔍 מחפש חשבונית בקופה{busy}…")
+                    jobs.put({"job": "bot", "cmd": "invoice", "q": q})
             elif text == B_ASK:
                 pending = "ai"
                 tg_send("🤖 כתוב או הקלט שאלה חופשית — אעביר אותה ל-Claude.\nכדי לשמור כלל קבוע: כתוב „כלל: …”")
