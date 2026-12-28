@@ -1753,21 +1753,95 @@ def team_mark_done(rid):
     return hit
 
 
+TEAM_DOC_ID = "1NaIE04Ad7B9QIEsSVvBN1ts2lDTyqCvYhXyTKmFQ5nA"
+TEAM_HEADS = [("פריט חסר", "פריט חסר"), ("לקוח ביקש", "לקוח ביקש"), ("לקוח מחכה", "לקוח מחכה"),
+              ("מוצר תקול", "מוצר תקול"), ("הערה כללית", "הערות כלליות")]
+_gcred = {}
+
+
+def google_token():
+    """Access token from the Google service account key in the add-on options (Docs scope)."""
+    raw = (options().get("google_service_account") or "").strip()
+    if not raw:
+        return None
+    from google.oauth2 import service_account
+    from google.auth.transport.requests import Request
+    c = _gcred.get("c")
+    if c is None or _gcred.get("raw") != raw:
+        c = service_account.Credentials.from_service_account_info(
+            json.loads(raw), scopes=["https://www.googleapis.com/auth/documents"])
+        _gcred.update(c=c, raw=raw)
+    if not c.valid:
+        c.refresh(Request())
+    return c.token
+
+
+def _ptext(el):
+    return "".join(x.get("textRun", {}).get("content", "")
+                   for x in el.get("paragraph", {}).get("elements", []))
+
+
+_drive_lock = threading.Lock()
+
+
 def drive_push(e):
-    """Write a team report straight into the Drive document (Apps Script web app)."""
-    url = (options().get("drive_webhook") or "").strip()
-    if not url:
-        return
-    for _ in range(3):
+    """Write a team report straight into the Drive team document."""
+    for attempt in range(3):
         try:
-            r = requests.post(url, json={k: e.get(k) for k in ("id", "time", "kind", "who", "text", "photo", "barcode")},
-                              timeout=40)
-            ok = r.ok and '"ok":true' in r.text.replace(" ", "")
-            log(f"drive push #{e.get('id')}: {'ok' if ok else r.status_code}")
-            if ok:
-                return
+            with _drive_lock:
+                tok = google_token()
+                if not tok:
+                    return
+                H = {"Authorization": f"Bearer {tok}"}
+                base = f"https://docs.googleapis.com/v1/documents/{TEAM_DOC_ID}"
+                doc = requests.get(base, headers=H, timeout=30).json()
+                body = doc["body"]["content"]
+                last, last_txt = 0, None
+                for el in body:
+                    m = re.search(r"last_id:\s*(\d+)", _ptext(el))
+                    if m:
+                        last, last_txt = int(m.group(1)), m.group(0)
+                        break
+                rid = int(e.get("id") or 0)
+                if rid <= last:
+                    return
+                head = "הערות כלליות"
+                for k, h in TEAM_HEADS:
+                    if k in (e.get("kind") or ""):
+                        head = h
+                        break
+                table = None
+                for i, el in enumerate(body):
+                    st = el.get("paragraph", {}).get("paragraphStyle", {}).get("namedStyleType", "")
+                    if st.startswith("HEADING") and head in _ptext(el):
+                        table = next((x for x in body[i + 1:] if "table" in x), None)
+                        break
+                if not table:
+                    log(f"drive push: no table for {head}")
+                    return
+                rows = table["table"]["tableRows"]
+                s_end = rows[-1]["endIndex"]
+                what = (e.get("text") or "").strip()
+                if e.get("barcode"):
+                    what += (" — " if what else "") + f"ברקוד {e['barcode']}"
+                cells = [str(rid), e.get("time") or "", e.get("who") or "", what or "(תמונה)",
+                         "נשלחה לרן בבוט" if e.get("photo") else "", ""]
+                reqs = [{"insertTableRow": {"tableCellLocation": {"tableStartLocation": {"index": table["startIndex"]},
+                                                                   "rowIndex": len(rows) - 1, "columnIndex": 0},
+                                            "insertBelow": True}}]
+                for ci in reversed(range(len(cells))):
+                    if cells[ci]:
+                        reqs.append({"insertText": {"location": {"index": s_end + 2 + 2 * ci}, "text": cells[ci]}})
+                if last_txt:
+                    reqs.append({"replaceAllText": {"containsText": {"text": last_txt, "matchCase": True},
+                                                    "replaceText": f"last_id: {rid}"}})
+                r = requests.post(base + ":batchUpdate", headers=H, timeout=30,
+                                  json={"requests": reqs, "writeControl": {"requiredRevisionId": doc["revisionId"]}})
+                log(f"drive push #{rid}: {'ok' if r.ok else r.status_code}")
+                if r.ok:
+                    return
         except Exception as ex:
-            log(f"drive push: {type(ex).__name__}")
+            log(f"drive push: {type(ex).__name__}: {str(ex)[:120]}")
         time.sleep(10)
 
 

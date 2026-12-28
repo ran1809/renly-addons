@@ -1,5 +1,5 @@
 name: Renly Agent
-version: "0.8.6"
+version: "0.8.7"
 slug: renly_agent
 description: קורא דוחות מ-CashOnTab (קריאה בלבד) ומעביר אותם לסוכן של רנלי דרך Home Assistant
 url: https://github.com/ran1809/renly-addons
@@ -21,7 +21,7 @@ options:
   midday_time: "17:30"
   ai_monthly_limit: 300
   team_bot_token: ""
-  drive_webhook: ""
+  google_service_account: ""
 schema:
   cashontab_url: url
   cashontab_company: str
@@ -32,4 +32,4 @@ schema:
   midday_time: match(^\d\d:\d\d$)
   ai_monthly_limit: int(0,5000)
   team_bot_token: password?
-  drive_webhook: password?
+  google_service_account: password?
