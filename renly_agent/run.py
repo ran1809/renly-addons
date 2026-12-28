@@ -2031,7 +2031,7 @@ def msg_team(days=7):
     waiting = [r for r in rep if r.get("kind") == "לקוח מחכה למוצר" and not r.get("done")]
     rec = [r for r in rep if when(r) >= cut and r.get("kind") != "לקוח מחכה למוצר"]
     if not rec and not waiting:
-        return f"👥 אין דיווחי צוות ב-{days} הימים האחרונים, ואין לקוחות שמחכים."
+        return f"👥 אין דיווחי צוות ב-{days} הימים האחרונים, ואין לקוחות שמחכים." + "\n\n📄 המסמך בדרייב:\nhttps://docs.google.com/document/d/" + TEAM_DOC_ID + "/edit"
     lines = [f"👥 דיווחי צוות — {days} ימים אחרונים"]
     if waiting:
         lines += ["", f"⏳ לקוחות שמחכים למוצר — עד שתסמן ({len(waiting)})"]
@@ -2044,7 +2044,7 @@ def msg_team(days=7):
             for r in rows:
                 t = r.get("text") or "(תמונה)"
                 lines.append(f"• {r['time'][:5]} {t}" + (f" — ברקוד {r['barcode']}" if r.get("barcode") else "") + f" ({r.get('who')})")
-    text = "\n".join(lines)
+    text = "\n".join(lines) + "\n\n📄 המסמך בדרייב:\nhttps://docs.google.com/document/d/" + TEAM_DOC_ID + "/edit"
     if waiting:
         kb = [[{"text": f"✅ #{r['id']} עודכן", "callback_data": f"wait:{r['id']}"}] for r in waiting[:20]]
         return text, {"inline_keyboard": kb}
