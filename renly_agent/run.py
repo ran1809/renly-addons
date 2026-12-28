@@ -997,8 +997,9 @@ B_ALERTS = "🔔 ההתראות שלי"
 B_ASK = "🤖 שאל את Claude"
 B_TEAM = "👥 דיווחי צוות"
 B_INVOICE = "🧾 שחזור חשבונית"
+B_ORDER = "➕ הוסף להזמנה"
 MENU_KEYBOARD = {"keyboard": [[B_SALES, B_RETURNS], [B_COST, B_STOCK], [B_DEVICES, B_LAB],
-                              [B_GENERAL, B_STAFF], [B_COMPARE, B_LOW], [B_TEAM, B_ASK], [B_INVOICE, B_ALERTS]],
+                              [B_GENERAL, B_STAFF], [B_COMPARE, B_LOW], [B_TEAM, B_ASK], [B_INVOICE, B_ORDER], [B_ALERTS]],
                  "resize_keyboard": True, "is_persistent": True}
 
 ALERTS_TEXT = """🔔 ההתראות שלך — הבוט בודק את הקופה כל 20 דקות בשעות הפתיחה, ושולח הודעה רק כשקורה אחד מאלה:
@@ -2320,11 +2321,353 @@ def inv_job(c, job):
             say(cap + "\n😕 לא הצלחתי להוריד את ה-PDF.")
 
 
+# ---------------------------------------------------------------- add to order list (Ran's bot)
+ORDER_DOC_ID = "1-D2_plWfRUDutB-GcZljfTpDtsQ3aA-sLLU_f__h8dM"
+ORDER_DOC_URL = f"https://docs.google.com/document/d/{ORDER_DOC_ID}/edit"
+ODOC_FIELDS = ("revisionId,body(content(startIndex,endIndex,paragraph(elements(startIndex,endIndex,textRun(content))),"
+               "table(tableRows(tableCells(startIndex,endIndex,content(startIndex,endIndex,"
+               "paragraph(elements(startIndex,endIndex,textRun(content)))))))))")
+ORDER_HELP = ("➕ הוספה לרשימת ההזמנות — כתוב שם מוצר או ברקוד, או צלם את הברקוד 📷\n"
+              "אפשר להוסיף כמות: „x3”, „3 יח׳” או „כמות 3” (בלי כמות = 1).\n"
+              "דוגמה: כבל טייפ סי לבן x3\n"
+              "אחרי זה תבחר ספק ותאשר — ורק אז זה נכנס לרשימה.")
+ORDER_PEND = {}
+_order_lock = threading.Lock()
+QTY_RES = [re.compile(r"(?:כמות|x|X|×|\*)\s*(\d{1,3})\b"),
+           re.compile(r"\b(\d{1,3})\s*(?:יח['׳]?|יחידות)(?=\s|$)"),
+           re.compile(r"^\s*(\d{1,2})\s+(?=\D)")]
+
+
+def parse_order_q(text):
+    t, qty = (text or "").strip(), 1
+    for rx in QTY_RES:
+        m = rx.search(t)
+        if m:
+            qty = int(m.group(1))
+            t = (t[:m.start()] + " " + t[m.end():]).strip()
+            break
+    t = re.sub(r"^\s*(?:הוסף|תוסיף|להזמנה|הזמנה)\s*[:\-]?\s*", "", t).strip(" ,-:")
+    return t, max(1, min(qty, 999))
+
+
+def _cell_txt(cell):
+    return "".join(_ptext(p) for p in cell.get("content", [])).strip()
+
+
+def odoc_get(H):
+    r = requests.get(f"https://docs.googleapis.com/v1/documents/{ORDER_DOC_ID}", headers=H,
+                     params={"fields": ODOC_FIELDS}, timeout=90)
+    r.raise_for_status()
+    return r.json()
+
+
+def odoc_tables(doc):
+    out, prev = [], None
+    for el in doc["body"]["content"]:
+        if "table" in el:
+            out.append((prev, el))
+        elif "paragraph" in el and _ptext(el).strip():
+            prev = el
+    return out
+
+
+def odoc_sup_names(doc):
+    return [re.sub(r"\s*\(\d+\)\s*$", "", _ptext(h).strip()) if h else f"טבלה {i + 1}"
+            for i, (h, _) in enumerate(odoc_tables(doc))]
+
+
+def odoc_find(doc, barcode, name):
+    for h, t in odoc_tables(doc):
+        for r in t["table"]["tableRows"][1:]:
+            cells = r["tableCells"]
+            if len(cells) < 7:
+                continue
+            bc, nm = _cell_txt(cells[6]), _cell_txt(cells[2])
+            if (barcode and bc == barcode) or (name and nm and nm == name):
+                return {"n": _cell_txt(cells[0]), "qty": _cell_txt(cells[5]), "name": nm}
+    return None
+
+
+def _replace_reqs(start, end, text):
+    reqs = []
+    if end > start:
+        reqs.append({"deleteContentRange": {"range": {"startIndex": start, "endIndex": end}}})
+    if text:
+        reqs.append({"insertText": {"location": {"index": start}, "text": text}})
+    return reqs
+
+
+def odoc_fix_numbers(doc):
+    """Edits (start, reqs) that make the # column 1..N and the heading counts right."""
+    edits, n = [], 0
+    for h, t in odoc_tables(doc):
+        count = 0
+        for r in t["table"]["tableRows"][1:]:
+            c0 = r["tableCells"][0]
+            n += 1
+            count += 1
+            s, e = c0["content"][0]["startIndex"], c0["content"][-1]["endIndex"] - 1
+            if _cell_txt(c0) != str(n):
+                edits.append((s, _replace_reqs(s, e, str(n))))
+        if h:
+            for el in h["paragraph"]["elements"]:
+                txt = el.get("textRun", {}).get("content", "")
+                m = re.search(r"\((\d+)\)\s*$", txt)
+                if m and int(m.group(1)) != count:
+                    s = el["startIndex"] + m.start(1)
+                    edits.append((s, _replace_reqs(s, el["startIndex"] + m.end(1), str(count))))
+    return edits
+
+
+def _batch(H, reqs, rev):
+    r = requests.post(f"https://docs.googleapis.com/v1/documents/{ORDER_DOC_ID}:batchUpdate", headers=H,
+                      json={"requests": reqs, "writeControl": {"requiredRevisionId": rev}}, timeout=60)
+    if not r.ok:
+        raise RuntimeError(f"docs {r.status_code}: {r.text[:200]}")
+
+
+def order_write(e):
+    """Add one row at the end of the supplier table, then renumber the whole list."""
+    with _order_lock:
+        tok = google_token()
+        if not tok:
+            raise RuntimeError("אין מפתח גוגל בתוסף")
+        H = {"Authorization": f"Bearer {tok}"}
+        for attempt in range(3):
+            try:
+                doc = odoc_get(H)
+                tabs = odoc_tables(doc)
+                t = tabs[e["ti"]][1]
+                rows = t["table"]["tableRows"]
+                _batch(H, [{"insertTableRow": {"tableCellLocation": {"tableStartLocation": {"index": t["startIndex"]},
+                                                                      "rowIndex": len(rows) - 1, "columnIndex": 0},
+                                               "insertBelow": True}}], doc["revisionId"])
+                break
+            except RuntimeError as ex:
+                if "400" in str(ex) and attempt < 2:
+                    time.sleep(2)
+                    continue
+                raise
+        for attempt in range(3):
+            doc = odoc_get(H)
+            t = odoc_tables(doc)[e["ti"]][1]
+            new = t["table"]["tableRows"][-1]["tableCells"]
+            vals = ["", e["kind"], e["name"], e["stock"], e["want"], str(e["qty"]), e.get("barcode", ""),
+                    "", "", f"נוסף מהבוט {now():%d.%m}"]
+            edits = []
+            for i in range(1, min(len(new), len(vals))):
+                if vals[i]:
+                    s = new[i]["content"][0]["startIndex"]
+                    edits.append((s, [{"insertText": {"location": {"index": s}, "text": vals[i]}}]))
+            edits += odoc_fix_numbers(doc)
+            edits.sort(key=lambda x: -x[0])
+            reqs = [rq for _, rs in edits for rq in rs]
+            try:
+                _batch(H, reqs, doc["revisionId"])
+                break
+            except RuntimeError as ex:
+                if "400" in str(ex) and attempt < 2:
+                    time.sleep(2)
+                    continue
+                raise
+        doc = odoc_get(H)
+        t = odoc_tables(doc)[e["ti"]][1]
+        return _cell_txt(t["table"]["tableRows"][-1]["tableCells"][0])
+
+
+def _kind_of(name):
+    n = (name or "").lower()
+    if re.search(r"כיסוי|נרתיק|case|magsafe|magring", n):
+        return "כיסוי"
+    if re.search(r"מגן|זכוכית|glass|מדבקה|lens", n):
+        return "מגן"
+    if re.search(r"אוזני|airpods|buds|jbl|earphone", n):
+        return "אוזניות"
+    if re.search(r"galaxy|iphone \d+ ?\d+gb|\d+gb רשמי|מכשיר", n):
+        return "מכשיר"
+    return "אביזר"
+
+
+def _sup_guess(sup, names):
+    if not sup:
+        return None
+    toks = [w for w in re.split(r"[\s()/,\-—]+", sup.lower()) if len(w) >= 3]
+    for i, nm in enumerate(names):
+        low = nm.lower()
+        if any(w in low for w in toks):
+            return i
+    return None
+
+
+def order_card(key):
+    e = ORDER_PEND[key]
+    lines = ["➕ להוסיף לרשימת ההזמנות?", "", f"• {e['name']}"]
+    meta = []
+    if e.get("barcode"):
+        meta.append(f"ברקוד {e['barcode']}")
+    meta.append(f"במלאי {e['stock']}")
+    meta.append(f"רצוי {e['want']}")
+    lines.append("   " + " | ".join(meta))
+    lines.append(f"   להזמין: {e['qty']}")
+    if e.get("dup"):
+        d = e["dup"]
+        lines.append(f"\n⚠️ כבר ברשימה: שורה {d['n']} (להזמין {d['qty']}). אפשר להוסיף בכל זאת.")
+    lines.append("\nבחר ספק — רק אז זה נכנס לרשימה:")
+    kb = [[{"text": "➖", "callback_data": f"oq:{key}:-1"}, {"text": f"כמות {e['qty']}", "callback_data": f"oq:{key}:0"},
+           {"text": "➕", "callback_data": f"oq:{key}:1"}]]
+    names = e["sups"]
+    order = list(range(len(names)))
+    if e.get("guess") is not None:
+        order.remove(e["guess"])
+        order.insert(0, e["guess"])
+    row = []
+    for i in order:
+        label = ("⭐ " if i == e.get("guess") else "") + names[i][:28]
+        row.append({"text": label, "callback_data": f"osup:{key}:{i}"})
+        if len(row) == 2:
+            kb.append(row)
+            row = []
+    if row:
+        kb.append(row)
+    kb.append([{"text": "❌ ביטול", "callback_data": f"ocan:{key}"}])
+    return "\n".join(lines), {"inline_keyboard": kb}
+
+
+def _order_entry(it, qty, stock, th, sups, doc):
+    code, bc = str(it.get("code", "")), str(it.get("barcode", ""))
+    q_ = stock.get(code, stock.get(bc))
+    t = next((x for x in th if str(x.get("c")) in (code, bc) or str(x.get("b")) in (code, bc)), None)
+    want = t.get("t") if t else None
+    e = {"name": it["name"], "barcode": bc, "qty": qty,
+         "stock": f"{q_:g}" if q_ is not None else "0 (לא בדוח המלאי)",
+         "want": f"{float(want):g}" if want not in (None, "") else "—",
+         "kind": _kind_of(it["name"]), "sups": sups,
+         "guess": _sup_guess((t or {}).get("s"), sups), "dup": odoc_find(doc, bc, it["name"])}
+    return e
+
+
+def order_send_card(key):
+    text, kb = order_card(key)
+    r = tg_api("sendMessage", chat_id=tg_conf().get("chat_id"), text=text,
+               reply_markup=json.dumps(kb, ensure_ascii=False))
+    try:
+        ORDER_PEND[key]["mid"] = r.json()["result"]["message_id"]
+    except Exception:
+        pass
+
+
+def order_job(c, job):
+    q, qty = parse_order_q(job.get("q", ""))
+    if not q:
+        tg_send(ORDER_HELP)
+        return
+    tok = google_token()
+    if not tok:
+        tg_send("😕 אין לי גישה לרשימת ההזמנות (חסר מפתח גוגל בתוסף).", keyboard=True)
+        return
+    doc = odoc_get({"Authorization": f"Bearer {tok}"})
+    sups = odoc_sup_names(doc)
+    items = items_search(c, q)
+    try:
+        th = json.load(open(THRESH_FILE))
+    except Exception:
+        th = []
+    stock = {}
+    if items:
+        for s in stock_now(c):
+            stock[s["code"]] = s["qty"]
+            stock[s["barcode"]] = s["qty"]
+    key = f"{int(time.time()) % 100000}"
+    if len(items) == 1:
+        ORDER_PEND[key] = _order_entry(items[0], qty, stock, th, sups, doc)
+        order_send_card(key)
+        return
+    if not items:
+        is_code = bool(re.fullmatch(r"[\dA-Za-z]{6,}", q))
+        ORDER_PEND[key] = {"name": q, "barcode": q if is_code else "", "qty": qty, "stock": "0 (לא בקופה)",
+                           "want": "—", "kind": _kind_of(q), "sups": sups, "guess": len(sups) - 1,
+                           "dup": odoc_find(doc, q if is_code else "", q)}
+        tg_send(f"🔎 לא מצאתי בקופה „{q}”. אפשר להוסיף אותו לרשימה כמו שכתבת:")
+        order_send_card(key)
+        return
+    ORDER_PEND[key] = {"cands": items[:6], "qty": qty, "stock": stock, "th": th, "sups": sups, "doc_dup": None, "q": q}
+    kb = [[{"text": f"{it['name'][:40]}", "callback_data": f"osel:{key}:{i}"}] for i, it in enumerate(items[:6])]
+    kb.append([{"text": f"✍️ להוסיף „{q[:25]}” כמו שכתבתי", "callback_data": f"osel:{key}:n"}])
+    kb.append([{"text": "❌ ביטול", "callback_data": f"ocan:{key}"}])
+    more = f" (מציג 6 מתוך {len(items)})" if len(items) > 6 else ""
+    tg_send(f"🔎 מצאתי כמה מוצרים ל„{q}”{more} — איזה מהם?", inline={"inline_keyboard": kb})
+
+
+def order_callback(data):
+    """Handle osel / oq / osup / ocan buttons. Returns a short toast text."""
+    kind, key, arg = (data.split(":") + ["", ""])[:3]
+    e = ORDER_PEND.get(key)
+    if not e:
+        return "הבקשה כבר לא פעילה — שלח שוב"
+    if kind == "ocan":
+        ORDER_PEND.pop(key, None)
+        tg_send("❌ בוטל — לא נוסף כלום לרשימה.", keyboard=True)
+        return "בוטל"
+    if kind == "osel":
+        def pick():
+            try:
+                tok = google_token()
+                doc = odoc_get({"Authorization": f"Bearer {tok}"})
+                if arg == "n":
+                    q = e["q"]
+                    is_code = bool(re.fullmatch(r"[\dA-Za-z]{6,}", q))
+                    ne = {"name": q, "barcode": q if is_code else "", "qty": e["qty"], "stock": "0 (לא בקופה)",
+                          "want": "—", "kind": _kind_of(q), "sups": e["sups"], "guess": len(e["sups"]) - 1,
+                          "dup": odoc_find(doc, "", q)}
+                else:
+                    ne = _order_entry(e["cands"][int(arg)], e["qty"], e["stock"], e["th"], e["sups"], doc)
+                ORDER_PEND[key] = ne
+                order_send_card(key)
+            except Exception as ex:
+                log(traceback.format_exc())
+                tg_send(f"😕 לא הצלחתי לפתוח את רשימת ההזמנות ({str(ex)[:100]}).", keyboard=True)
+        threading.Thread(target=pick, daemon=True).start()
+        return "רגע…"
+    if "sups" not in e or "name" not in e:
+        return "בחר קודם מוצר"
+    if kind == "oq":
+        d = int(arg or 0)
+        if d == 0:
+            return f"כמות {e['qty']}"
+        e["qty"] = max(1, e["qty"] + d)
+        text, kb = order_card(key)
+        if e.get("mid"):
+            tg_api("editMessageText", chat_id=tg_conf().get("chat_id"), message_id=e["mid"], text=text,
+                   reply_markup=json.dumps(kb, ensure_ascii=False))
+        return f"כמות {e['qty']}"
+    if kind == "osup":
+        e["ti"] = int(arg)
+        ORDER_PEND.pop(key, None)
+        if e.get("mid"):
+            tg_api("editMessageReplyMarkup", chat_id=tg_conf().get("chat_id"), message_id=e["mid"],
+                   reply_markup=json.dumps({"inline_keyboard": []}))
+
+        def write():
+            try:
+                n = order_write(e)
+                tg_send(f"✅ נוסף לרשימת ההזמנות — {e['sups'][e['ti']]}, שורה {n}:\n"
+                        f"• {e['name']} — להזמין {e['qty']}\n{ORDER_DOC_URL}", keyboard=True)
+            except Exception as ex:
+                log(traceback.format_exc())
+                tg_send(f"😕 לא הצלחתי להוסיף לרשימה ({str(ex)[:120]}). כלום לא נכתב — נסה שוב.", keyboard=True)
+        threading.Thread(target=write, daemon=True).start()
+        return "מוסיף…"
+    return ""
+
+
 def bot_job(c, job):
     cmd = job.get("cmd")
     try:
         if cmd == "invoice":
             inv_job(c, job)
+            return
+        if cmd == "order":
+            order_job(c, job)
             return
         if cmd == "search":
             text = msg_search(c, job.get("q", ""), with_cost=job.get("cost", True))
@@ -2343,8 +2686,9 @@ def tg_menu():
     tg_send("📋 התפריט של רנלי — לחץ על כפתור.\nכדי לחפש מוצר אפשר גם פשוט לכתוב את השם או הברקוד.", keyboard=True)
 
 
-ALL_BUTTONS = {B_SALES, B_RETURNS, B_COST, B_STOCK, B_DEVICES, B_LAB, B_GENERAL, B_STAFF, B_COMPARE, B_LOW, B_ALERTS, B_ASK, B_TEAM, B_INVOICE}
+ALL_BUTTONS = {B_SALES, B_RETURNS, B_COST, B_STOCK, B_DEVICES, B_LAB, B_GENERAL, B_STAFF, B_COMPARE, B_LOW, B_ALERTS, B_ASK, B_TEAM, B_INVOICE, B_ORDER}
 INV_RE = re.compile(r"^\s*(?:שחזור|חשבונית)\s*[:\-]?\s*")
+ORDER_RE = re.compile(r"^\s*(?:הוסף|תוסיף)\s+(?:להזמנה|לרשימה)\s*[:\-]?\s*")
 
 
 def bot_loop():
@@ -2399,6 +2743,14 @@ def bot_loop():
                         team_state({"pending": None})
                         tg_send("❌ הבקשה נדחתה.")
                 elif str(cq.get("from", {}).get("id")) == str(conf.get("chat_id")) and \
+                        re.match(r"^(osel|oq|osup|ocan):", str(cq.get("data", ""))):
+                    try:
+                        toast = order_callback(cq["data"])
+                    except Exception as ex:
+                        log(traceback.format_exc())
+                        toast = "שגיאה"
+                    tg_api("answerCallbackQuery", callback_query_id=cq["id"], text=toast or "")
+                elif str(cq.get("from", {}).get("id")) == str(conf.get("chat_id")) and \
                         str(cq.get("data", "")).startswith("rule:"):
                     if cq["data"] == "rule:yes" and PENDING_RULES:
                         add_rule(PENDING_RULES[0])
@@ -2426,7 +2778,10 @@ def bot_loop():
                 except Exception as e:
                     log(f"photo: {e}")
                     codes = []
-                if codes:
+                if codes and pending == "order":
+                    tg_send(f"📷 זיהיתי ברקוד {codes[0]} — מחפש בקופה כדי להוסיף להזמנה…")
+                    jobs.put({"job": "bot", "cmd": "order", "q": codes[0]})
+                elif codes:
                     tg_send(f"📷 זיהיתי ברקוד {codes[0]} — מחפש בקופה…")
                     jobs.put({"job": "bot", "cmd": "search", "q": codes[0], "cost": pending != "stock"})
                 else:
@@ -2448,6 +2803,17 @@ def bot_loop():
                     tg_send(mt[0], inline=mt[1])
                 else:
                     tg_send(mt, keyboard=True)
+            elif text == B_ORDER:
+                pending = "order"
+                tg_send(ORDER_HELP)
+            elif (pending == "order" and text not in ALL_BUTTONS) or ORDER_RE.match(text):
+                pending = None
+                q = ORDER_RE.sub("", text).strip()
+                if not q:
+                    tg_send(ORDER_HELP)
+                else:
+                    tg_send(f"🔍 מחפש בקופה ובודק את רשימת ההזמנות{busy}…")
+                    jobs.put({"job": "bot", "cmd": "order", "q": q})
             elif text == B_INVOICE:
                 pending = "inv"
                 tg_send(INV_HELP)
