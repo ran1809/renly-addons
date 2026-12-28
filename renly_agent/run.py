@@ -1666,13 +1666,15 @@ T_MISSING = "📦 פריט חסר חריג"
 T_ASKED = "🙋 לקוח ביקש מוצר שאין"
 T_WAITING = "⏳ לקוח מחכה למוצר"
 T_DEFECT = "⚠️ מוצר תקול / החזרה"
-T_KINDS = {T_MISSING: "פריט חסר", T_ASKED: "לקוח ביקש — אין אצלנו", T_WAITING: "לקוח מחכה למוצר", T_DEFECT: "מוצר תקול / החזרה"}
+T_NOTE = "📝 הערה כללית"
+T_KINDS = {T_MISSING: "פריט חסר", T_ASKED: "לקוח ביקש — אין אצלנו", T_WAITING: "לקוח מחכה למוצר", T_DEFECT: "מוצר תקול / החזרה", T_NOTE: "הערה כללית"}
 T_HINT = {T_MISSING: "📦 כתוב את שם המוצר, או צלם אותו / את הברקוד. אפשר גם הקלטה.",
           T_ASKED: "🙋 מה הלקוח ביקש? כתוב, צלם או הקלט.",
           T_WAITING: "⏳ כתוב: איזה מוצר + שם הלקוח + טלפון.\nלמשל: כיסוי S26 Ultra ורוד — דנה 0501234567",
-          T_DEFECT: "⚠️ איזה מוצר, מה הבעיה, ומאיזה ספק אם ידוע. אפשר לצלם."}
+          T_DEFECT: "⚠️ איזה מוצר, מה הבעיה, ומאיזה ספק אם ידוע. אפשר לצלם.",
+          T_NOTE: "📝 כתוב לרן כל דבר — הערה, בקשה, משהו שקרה. אפשר גם לצלם או להקליט."}
 T_STAFF = ["אביחי", "רן"]
-TEAM_KB = {"keyboard": [[T_MISSING, T_ASKED], [T_WAITING, T_DEFECT]], "resize_keyboard": True, "is_persistent": True}
+TEAM_KB = {"keyboard": [[T_MISSING, T_ASKED], [T_WAITING, T_DEFECT], [T_NOTE]], "resize_keyboard": True, "is_persistent": True}
 
 
 def team_tok():
@@ -1765,7 +1767,8 @@ def team_save(kind, who, text, photo=None):
     e = dict(e)
     team_reports(add=e)
     head = {T_DEFECT: "⚠️ צוות רנלי — מוצר תקול / החזרה", T_WAITING: "⏳ צוות רנלי — לקוח מחכה למוצר",
-            T_ASKED: "🙋 צוות רנלי — לקוח ביקש מוצר שאין", T_MISSING: "📦 צוות רנלי — פריט חסר"}[kind]
+            T_ASKED: "🙋 צוות רנלי — לקוח ביקש מוצר שאין", T_MISSING: "📦 צוות רנלי — פריט חסר",
+            T_NOTE: "📝 צוות רנלי — הערה כללית"}[kind]
     msg = f"{head}\nמדווח: {who}\n{text or '(תמונה)'}" + (f"\nברקוד: {e['barcode']}" if e.get("barcode") else "")
     if kind == T_WAITING:
         msg += "\n\nיישאר ברשימה עד שתסמן שהלקוח עודכן."
@@ -1873,7 +1876,7 @@ def msg_team(days=7):
         lines += ["", f"⏳ לקוחות שמחכים למוצר — עד שתסמן ({len(waiting)})"]
         for r in waiting:
             lines.append(f"• #{r['id']} {r['time'][:5]} {r.get('text') or '(תמונה)'} ({r.get('who')})")
-    for kind, icon in (("פריט חסר", "📦"), ("לקוח ביקש — אין אצלנו", "🙋"), ("מוצר תקול / החזרה", "⚠️")):
+    for kind, icon in (("פריט חסר", "📦"), ("לקוח ביקש — אין אצלנו", "🙋"), ("מוצר תקול / החזרה", "⚠️"), ("הערה כללית", "📝")):
         rows = [r for r in rec if r.get("kind") == kind]
         if rows:
             lines += ["", f"{icon} {kind} ({len(rows)})"]
