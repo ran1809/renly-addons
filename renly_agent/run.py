@@ -491,6 +491,17 @@ def do_job(job):
                 log(f"team bot check failed: {type(e).__name__}")
         status("idle", name)
         return
+    if name == "set_public_url":
+        open(PUBLIC_URL_FILE, "w").write(job.get("url", "").strip())
+        log("public url set")
+        status("idle", name)
+        return
+    if name == "drive_push":   # re-send one stored report (e.g. after a failure)
+        rep = [r for r in team_reports() if r.get("id") == job.get("id")]
+        if rep:
+            drive_push(rep[0])
+        status("idle", name)
+        return
     if name == "drive_check":
         try:
             tok = google_token()
@@ -1770,6 +1781,9 @@ TEAM_DOC_ID = "1NaIE04Ad7B9QIEsSVvBN1ts2lDTyqCvYhXyTKmFQ5nA"
 TEAM_HEADS = [("פריט חסר", "פריט חסר"), ("לקוח ביקש", "לקוח ביקש"), ("לקוח מחכה", "לקוח מחכה"),
               ("מוצר תקול", "מוצר תקול"), ("הערה כללית", "הערות כלליות")]
 _gcred = {}
+TEAM_PHOTOS = "/data/team_photos"
+PUBLIC_URL_FILE = "/data/public_url.txt"
+WWW_DIR = "/homeassistant/www/rt"
 
 
 def google_token():
@@ -1795,6 +1809,32 @@ def _ptext(el):
 
 
 _drive_lock = threading.Lock()
+
+
+def stage_photo(rid):
+    """Put the report photo where Google can fetch it once (HA /local over the remote URL)."""
+    src = f"{TEAM_PHOTOS}/{rid}.jpg"
+    try:
+        base = open(PUBLIC_URL_FILE).read().strip().rstrip("/")
+    except Exception:
+        return None, None
+    if not (base and os.path.exists(src)):
+        return None, None
+    import secrets, shutil
+    os.makedirs(WWW_DIR, exist_ok=True)
+    name = secrets.token_urlsafe(24) + ".jpg"
+    dst = f"{WWW_DIR}/{name}"
+    shutil.copy(src, dst)
+    url = f"{base}/local/rt/{name}"
+    try:
+        ok = requests.get(url, timeout=20).status_code == 200
+    except Exception:
+        ok = False
+    if not ok:
+        log("drive photo: public URL not reachable (HA restart may be needed for /local)")
+        os.remove(dst)
+        return None, None
+    return url, dst
 
 
 def drive_push(e):
@@ -1837,12 +1877,16 @@ def drive_push(e):
                 what = (e.get("text") or "").strip()
                 if e.get("barcode"):
                     what += (" — " if what else "") + f"ברקוד {e['barcode']}"
+                img_url, img_path = (stage_photo(rid) if e.get("photo") and attempt < 2 else (None, None))
                 cells = [str(rid), e.get("time") or "", e.get("who") or "", what or "(תמונה)",
-                         "נשלחה לרן בבוט" if e.get("photo") else "", ""]
+                         "" if img_url else ("נשלחה לרן בבוט" if e.get("photo") else ""), ""]
                 reqs = [{"insertTableRow": {"tableCellLocation": {"tableStartLocation": {"index": table["startIndex"]},
                                                                    "rowIndex": len(rows) - 1, "columnIndex": 0},
                                             "insertBelow": True}}]
                 for ci in reversed(range(len(cells))):
+                    if ci == 4 and img_url:
+                        reqs.append({"insertInlineImage": {"location": {"index": s_end + 2 + 2 * ci}, "uri": img_url,
+                                                           "objectSize": {"width": {"magnitude": 110, "unit": "PT"}}}})
                     if cells[ci]:
                         reqs.append({"insertText": {"location": {"index": s_end + 2 + 2 * ci}, "text": cells[ci]}})
                 if last_txt:
@@ -1850,7 +1894,12 @@ def drive_push(e):
                                                     "replaceText": f"last_id: {rid}"}})
                 r = requests.post(base + ":batchUpdate", headers=H, timeout=30,
                                   json={"requests": reqs, "writeControl": {"requiredRevisionId": doc["revisionId"]}})
-                log(f"drive push #{rid}: {'ok' if r.ok else r.status_code}")
+                if img_path:
+                    try:
+                        os.remove(img_path)
+                    except Exception:
+                        pass
+                log(f"drive push #{rid}: {'ok' if r.ok else str(r.status_code) + ' ' + r.text[:150]}" + (" +photo" if img_url else ""))
                 if r.ok:
                     return
         except Exception as ex:
@@ -1871,6 +1920,12 @@ def team_save(kind, who, text, photo=None):
             e["barcode"] = codes[0]
     e = dict(e)
     team_reports(add=e)
+    if photo:
+        try:
+            os.makedirs(TEAM_PHOTOS, exist_ok=True)
+            open(f"{TEAM_PHOTOS}/{e['id']}.jpg", "wb").write(photo)
+        except Exception as ex:
+            log(f"team photo save: {type(ex).__name__}")
     threading.Thread(target=drive_push, args=(dict(e),), daemon=True).start()
     head = {T_DEFECT: "⚠️ צוות רנלי — מוצר תקול / החזרה", T_WAITING: "⏳ צוות רנלי — לקוח מחכה למוצר",
             T_ASKED: "🙋 צוות רנלי — לקוח ביקש מוצר שאין", T_MISSING: "📦 צוות רנלי — פריט חסר",
