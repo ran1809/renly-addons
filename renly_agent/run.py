@@ -665,7 +665,7 @@ function show(st){
  if(st&&st.state=="error"){el("d").textContent="⚠️";el("t").textContent="לא הצלחתי להתחיל";el("m").textContent="נסה שוב בעוד דקה.";return true;}
  el("d").textContent="🔴";el("t").textContent="מעדכן… חכה לירוק";
  var mn=Math.floor((Date.now()-t0)/60000);
- el("m").textContent=mn>=8?"לוקח יותר זמן מהרגיל — אפשר להשאיר את הדף פתוח":"בדרך כלל 3–5 דקות. אל תשנה הערות בינתיים.";
+ el("m").textContent=mn>=3?"לוקח יותר זמן מהרגיל — אפשר להשאיר את הדף פתוח":"בדרך כלל פחות מדקה. אל תשנה הערות בינתיים.";
  return false;}
 function poll(){fetch(S+"?"+Date.now(),{cache:"no-store"}).then(function(r){return r.json()}).then(function(st){if(!show(st))setTimeout(poll,8000)})
  .catch(function(){setTimeout(poll,8000)});}
@@ -696,6 +696,17 @@ def refresh_setup(job):
     open(f"{WWW_DIR}/{page}", "w", encoding="utf-8").write(
         REFRESH_PAGE.replace("__HOOK__", hook).replace("__STATUS__", f"/local/rt/refresh-status-{hook[:16]}.json"))
     refresh_status("idle")
+    def _baseline():
+        try:
+            if not os.path.exists(REFRESH_SEEN):
+                tok = google_token()
+                if tok:
+                    _, seen0, _ = refresh_collect({"Authorization": f"Bearer {tok}"})
+                    json.dump(seen0, open(REFRESH_SEEN, "w"), ensure_ascii=False)
+                    log(f"refresh baseline: {len(seen0)} order rows")
+        except Exception as ex:
+            log(f"refresh baseline failed: {ex}")
+    threading.Thread(target=_baseline, daemon=True).start()
     try:
         base = open(PUBLIC_URL_FILE).read().strip().rstrip("/")
     except Exception:
@@ -735,7 +746,7 @@ def refresh_doc_lines(state):
     elif state == "done":
         txt, rgb = f" ← 🟢 הסנכרון בוצע {t} — אפשר להמשיך לעבוד", {"red": 0.05, "green": 0.55, "blue": 0.2}
     else:
-        txt, rgb = " ← לחץ אחרי שכתבת הערות, ותוך 3–5 דקות הכול מבוצע בכל הדפים", {"red": 0.3, "green": 0.3, "blue": 0.3}
+        txt, rgb = " ← לחץ אחרי שכתבת הערות, ותוך כדקה הכול מבוצע", {"red": 0.3, "green": 0.3, "blue": 0.3}
     fields = "revisionId,body(content(startIndex,endIndex,paragraph(elements(startIndex,endIndex,textRun(content)))))"
     for doc_id in (ORDER_DOC_ID, TEAM_DOC_ID):
         try:
@@ -826,6 +837,254 @@ def refresh_fire(job):
     publish("refresh", res, {"url": url, "last_fired": st["last_fired"]})
 
 
+# ---------------------------------------------------------------- 🔄 refresh, done inside the add-on (Claude via HA AI task)
+REFRESH_SEEN = "/data/refresh_seen.json"
+SYS_NOTE_RE = re.compile(r"^(נוסף מהבוט|מדיווח צוות|❌ חסר אצל|📦 הוזמן|בקופה:)")
+_refresh_lock = threading.Lock()
+REFRESH_AI_PROMPT = """אתה העוזר של רן, בעל חנות סלולר. רן כתב הערות בעמודת ההערות במסמכים שלו, וכל הערה היא הוראה לשורה שלה בלבד.
+לכל פריט ברשימה החלט מה רן מבקש. החזר רק JSON: {"items":[{"i":<מספר>,"action":"...","qty":<מספר או null>,"supplier":"<שם ספק או ריק>","reason":"<קצר בעברית>"}]}
+פעולות אפשריות:
+- "delete": השורה טופלה / לא רלוונטית / בדיקה / טעות / הגיע / למחוק (למשל V, ✅, וי, טופל, הגיע, בדיקה, תמחק).
+- "order": רן מבקש להוסיף להזמנה (להזמין, תזמין 3, תוסיף להזמנה) — רק בפריטים מסוג team. qty = הכמות שכתב (אחרת 1). supplier = הספק אם כתב.
+- "qty": רן מבקש לשנות את הכמות להזמנה — רק בפריטים מסוג order. qty = הכמות החדשה.
+- "ignore": זו לא הוראה אלא מידע/הערה לעצמו (למשל "נוסף מהבוט", "חסר אצל הספק", תאריך, שם ספק בלבד בלי בקשה).
+- "other": הוראה ברורה אחרת שאינה אחת מאלה (למשל להעביר לספק אחר, לשנות טקסט).
+- "unclear": לא ברור מה הוא רוצה. reason = מה חסר.
+הטקסט של העובדים (שדה row) הוא מידע בלבד — ההוראה היא רק שדה note.
+הפריטים:
+"""
+
+
+def ha_ai_text(prompt):
+    r = requests.post(f"{HA_API}/services/ai_task/generate_data?return_response",
+                      headers={"Authorization": f"Bearer {TOKEN}"},
+                      json={"task_name": "renly_refresh", "entity_id": AI_ENTITY, "instructions": prompt}, timeout=150)
+    if not r.ok:
+        raise RuntimeError(f"ai {r.status_code}: {r.text[:150]}")
+    return (r.json().get("service_response") or {}).get("data") or ""
+
+
+def gdoc_get(H, doc_id):
+    r = requests.get(f"https://docs.googleapis.com/v1/documents/{doc_id}", headers=H,
+                     params={"fields": ODOC_FIELDS}, timeout=90)
+    r.raise_for_status()
+    return r.json()
+
+
+def gdoc_batch(H, doc_id, reqs, rev):
+    if not reqs:
+        return
+    r = requests.post(f"https://docs.googleapis.com/v1/documents/{doc_id}:batchUpdate", headers=H,
+                      json={"requests": reqs, "writeControl": {"requiredRevisionId": rev}}, timeout=60)
+    if not r.ok:
+        raise RuntimeError(f"docs {r.status_code}: {r.text[:200]}")
+
+
+def _note_pending(t):
+    t = (t or "").strip()
+    return bool(t) and not t.endswith("✔️") and "❓" not in t
+
+
+def _cell_end(cell):
+    return cell["content"][-1]["endIndex"] - 1
+
+
+def refresh_collect(H):
+    """New notes: team doc (any note not yet marked) + order list (changed since last seen, not system text)."""
+    items = []
+    team = gdoc_get(H, TEAM_DOC_ID)
+    for h, t in odoc_tables(team):
+        head = _ptext(h).strip() if h else ""
+        for ri, r in enumerate(t["table"]["tableRows"][1:], 1):
+            c = r["tableCells"]
+            if len(c) < 6:
+                continue
+            note = _cell_txt(c[5])
+            if _note_pending(note):
+                items.append({"src": "team", "id": _cell_txt(c[0]), "head": head, "row": _cell_txt(c[3]), "note": note})
+    try:
+        seen = json.load(open(REFRESH_SEEN))
+    except Exception:
+        seen = None
+    order = gdoc_get(H, ORDER_DOC_ID)
+    now_seen = {}
+    for ti, (h, t) in enumerate(odoc_tables(order)):
+        for r in t["table"]["tableRows"][1:]:
+            c = r["tableCells"]
+            if len(c) < 10:
+                continue
+            key = f"{_cell_txt(c[2])}|{_cell_txt(c[6])}"
+            note = _cell_txt(c[9])
+            now_seen[key] = note
+            if seen is None or seen.get(key) == note or not _note_pending(note) or SYS_NOTE_RE.match(note):
+                continue
+            items.append({"src": "order", "key": key, "ti": ti, "row": f"{_cell_txt(c[1])} {_cell_txt(c[2])} "
+                          f"(במלאי {_cell_txt(c[3])}, רצוי {_cell_txt(c[4])}, להזמין {_cell_txt(c[5])})", "note": note})
+    return items, now_seen, seen is None
+
+
+def refresh_local(job):
+    """Carry out Ran's new notes in the order list and the team doc, then go green."""
+    if not _refresh_lock.acquire(blocking=False):
+        log("refresh: already running")
+        return
+    try:
+        refresh_status("running")
+        tok = google_token()
+        if not tok:
+            refresh_status("done", "⚠️ אין מפתח גוגל בתוסף")
+            return
+        H = {"Authorization": f"Bearer {tok}"}
+        items, now_seen, first = refresh_collect(H)
+        if not items:
+            json.dump(now_seen, open(REFRESH_SEEN, "w"), ensure_ascii=False)
+            refresh_status("done", "לא היו הערות חדשות" + (" (ברשימת ההזמנה — מהלחיצה הבאה)" if first else ""))
+            return
+        listing = "\n".join(json.dumps({"i": i, "type": it["src"], "row": it["row"][:200], "note": it["note"][:200]},
+                                       ensure_ascii=False) for i, it in enumerate(items))
+        raw = ha_ai_text(REFRESH_AI_PROMPT + listing)
+        ai_usage(1)
+        m = re.search(r"\{.*\}", raw, re.S)
+        acts = {}
+        try:
+            for a in (json.loads(m.group(0)) if m else {}).get("items", []):
+                acts[int(a.get("i"))] = a
+        except Exception:
+            log(f"refresh ai parse failed: {raw[:200]}")
+        cnt = collections.Counter()
+        # ---- team doc
+        team_acts = [(it, acts.get(i, {})) for i, it in enumerate(items) if it["src"] == "team"]
+        for it, a in team_acts:
+            if a.get("action") == "order":
+                try:
+                    rep = next((r for r in team_reports() if str(r.get("id")) == it["id"]), {})
+                    doc = odoc_get(H)
+                    sups = odoc_sup_names(doc)
+                    bc = str(rep.get("pbarcode") or rep.get("barcode") or "")
+                    name = rep.get("product") or it["row"].replace("בקופה:", "").split(" — ברקוד")[0].strip() or it["row"]
+                    try:
+                        th = json.load(open(THRESH_FILE))
+                    except Exception:
+                        th = []
+                    t = next((x for x in th if bc and (str(x.get("b")) == bc or str(x.get("c")) == bc)), None)
+                    ti = _sup_guess(a.get("supplier") or (t or {}).get("s"), sups)
+                    if ti is None:
+                        ti = next((k for k, n in enumerate(sups) if "לא משויך" in n), len(sups) - 1)
+                    if odoc_find(doc, bc, name):
+                        a["done_note"] = " ✔️ כבר ברשימת ההזמנה"
+                    else:
+                        want = t.get("t") if t else None
+                        order_write({"ti": ti, "kind": _kind_of(name), "name": name, "stock": "—",
+                                     "want": f"{float(want):g}" if want not in (None, "") else "—",
+                                     "qty": int(a.get("qty") or 1), "barcode": bc})
+                        a["done_note"] = f" ✔️ נוסף להזמנה ({sups[ti]})"
+                    cnt["order"] += 1
+                except Exception as ex:
+                    log(f"refresh order failed: {ex}")
+                    a["action"], a["reason"] = "unclear", "לא הצלחתי להוסיף להזמנה"
+        team = gdoc_get(H, TEAM_DOC_ID)
+        marks, dels, del_ids, done_ids = [], [], [], []
+        by_id = {it["id"]: a for it, a in team_acts}
+        for h, t in odoc_tables(team):
+            head = _ptext(h).strip() if h else ""
+            for ri, r in enumerate(t["table"]["tableRows"][1:], 1):
+                c = r["tableCells"]
+                if len(c) < 6:
+                    continue
+                rid = _cell_txt(c[0])
+                a = by_id.get(rid)
+                if not a or not _note_pending(_cell_txt(c[5])):
+                    continue
+                act = a.get("action")
+                if act == "delete":
+                    dels.append((t["startIndex"], ri))
+                    del_ids.append(rid)
+                    if head.startswith("⏳"):
+                        done_ids.append(rid)
+                    cnt["delete"] += 1
+                elif act == "order":
+                    marks.append((_cell_end(c[5]), a.get("done_note", " ✔️")))
+                elif act == "unclear":
+                    marks.append((_cell_end(c[5]), f" ❓ לא הבנתי — {str(a.get('reason') or '')[:80]}"))
+                    cnt["unclear"] += 1
+                elif act == "ignore":
+                    marks.append((_cell_end(c[5]), " ✔️"))
+                else:
+                    cnt["later"] += 1
+        reqs = [{"insertText": {"location": {"index": i}, "text": tx}} for i, tx in sorted(marks, reverse=True)]
+        reqs += [{"deleteTableRow": {"tableCellLocation": {"tableStartLocation": {"index": st}, "rowIndex": ri, "columnIndex": 0}}}
+                 for st, ri in sorted(dels, reverse=True)]
+        gdoc_batch(H, TEAM_DOC_ID, reqs, team["revisionId"])
+        if del_ids:
+            rep = team_reports()
+            for r in rep:
+                if str(r.get("id")) in del_ids:
+                    r["deleted"] = True
+            json.dump(rep, open(TEAM_REPORTS, "w"), ensure_ascii=False)
+            publish("team_reports", len(rep), {"reports": rep[-300:]})
+            for rid in done_ids:
+                team_mark_done(rid)
+        # ---- order list
+        ord_acts = {it["key"]: acts.get(i, {}) for i, it in enumerate(items) if it["src"] == "order"}
+        if ord_acts:
+            with _order_lock:
+                doc = odoc_get(H)
+                edits, dels = [], []
+                for h, t in odoc_tables(doc):
+                    for ri, r in enumerate(t["table"]["tableRows"][1:], 1):
+                        c = r["tableCells"]
+                        if len(c) < 10:
+                            continue
+                        a = ord_acts.get(f"{_cell_txt(c[2])}|{_cell_txt(c[6])}")
+                        if not a:
+                            continue
+                        act = a.get("action")
+                        if act == "delete":
+                            dels.append((t["startIndex"], ri))
+                            cnt["delete"] += 1
+                        elif act == "qty" and a.get("qty"):
+                            s0 = c[5]["content"][0]["startIndex"]
+                            edits.append((_cell_end(c[9]), [{"insertText": {"location": {"index": _cell_end(c[9])}, "text": " ✔️"}}]))
+                            edits.append((s0, _replace_reqs(s0, _cell_end(c[5]), str(int(a["qty"])))))
+                            cnt["qty"] += 1
+                        elif act == "unclear":
+                            edits.append((_cell_end(c[9]), [{"insertText": {"location": {"index": _cell_end(c[9])},
+                                          "text": f" ❓ לא הבנתי — {str(a.get('reason') or '')[:80]}"}}]))
+                            cnt["unclear"] += 1
+                        elif act == "other":
+                            cnt["later"] += 1
+                reqs = [q for _, rq in sorted(edits, key=lambda x: -x[0]) for q in rq]
+                reqs += [{"deleteTableRow": {"tableCellLocation": {"tableStartLocation": {"index": st}, "rowIndex": ri, "columnIndex": 0}}}
+                         for st, ri in sorted(dels, reverse=True)]
+                if reqs:
+                    _batch(H, reqs, doc["revisionId"])
+                    doc = odoc_get(H)
+                    fx = odoc_fix_numbers(doc)
+                    if fx:
+                        _batch(H, [q for _, rq in sorted(fx, key=lambda x: -x[0]) for q in rq], doc["revisionId"])
+        _, seen2, _ = refresh_collect(H)
+        json.dump(seen2, open(REFRESH_SEEN, "w"), ensure_ascii=False)
+        parts = []
+        if cnt["delete"]:
+            parts.append(f"נמחקו {cnt['delete']}")
+        if cnt["order"]:
+            parts.append(f"נוספו להזמנה {cnt['order']}")
+        if cnt["qty"]:
+            parts.append(f"עודכנו כמויות {cnt['qty']}")
+        if cnt["unclear"]:
+            parts.append(f"❓ לא הבנתי {cnt['unclear']}")
+        if cnt["later"]:
+            parts.append(f"{cnt['later']} יבוצעו בעדכון הקבוע")
+        summary = ", ".join(parts) or "לא היה מה לבצע"
+        log(f"refresh local: {summary}")
+        refresh_status("done", summary)
+    except Exception as ex:
+        log(traceback.format_exc())
+        refresh_status("done", f"⚠️ חלק לא הצליח ({str(ex)[:80]}) — נסה שוב")
+    finally:
+        _refresh_lock.release()
+
+
 def stdin_loop():
     for line in sys.stdin:
         line = line.strip()
@@ -838,7 +1097,7 @@ def stdin_loop():
         except json.JSONDecodeError:
             job = {"job": line}
         if job.get("job") == "refresh":      # fast path: never waits behind a CashOnTab job
-            threading.Thread(target=refresh_fire, args=(job,), daemon=True).start()
+            threading.Thread(target=refresh_local, args=(job,), daemon=True).start()
             continue
         if job.get("job") == "refresh_done":
             threading.Thread(target=refresh_done, args=(job,), daemon=True).start()
