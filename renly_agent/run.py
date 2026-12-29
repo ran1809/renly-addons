@@ -1176,6 +1176,62 @@ def refresh_reports_apply(H, items, acts, cnt):
             log(f"refresh report doc update failed: {ex}")
 
 
+
+def order_add_photo(H, rid):
+    """Put the team report photo into the product cell of the order row that came from it."""
+    img_url, img_path = stage_photo(rid)
+    if not img_url:
+        return False
+    try:
+        doc = odoc_get(H)
+        for h, t in odoc_tables(doc):
+            for r in t["table"]["tableRows"][1:]:
+                c = r["tableCells"]
+                if len(c) < 10 or f"צוות #{rid}" not in _cell_txt(c[9]).replace("\\", ""):
+                    continue
+                at = _cell_end(c[2])
+                _batch(H, [{"insertText": {"location": {"index": at}, "text": "\n"}},
+                           {"insertInlineImage": {"location": {"index": at + 1}, "uri": img_url,
+                                                  "objectSize": {"width": {"magnitude": 90, "unit": "PT"}}}}],
+                       doc["revisionId"])
+                log(f"order photo #{rid}: ok")
+                return True
+        return False
+    except Exception as ex:
+        log(f"order photo #{rid} failed: {ex}")
+        return False
+    finally:
+        try:
+            os.remove(img_path)
+        except Exception:
+            pass
+
+
+def order_style_heads(H):
+    """Supplier headings in the order list: big, bold, on a coloured band."""
+    doc = odoc_get(H)
+    reqs = []
+    for h, t in odoc_tables(doc):
+        if not h:
+            continue
+        txt = _ptext(h)
+        if txt.startswith("🔄") or "⚠️" in txt[:3]:
+            continue
+        s0, e0 = h["startIndex"], h["endIndex"]
+        reqs.append({"updateParagraphStyle": {"range": {"startIndex": s0, "endIndex": e0},
+                     "paragraphStyle": {"namedStyleType": "HEADING_2",
+                                        "shading": {"backgroundColor": {"color": {"rgbColor": {"red": 0.85, "green": 0.92, "blue": 1}}}},
+                                        "spaceAbove": {"magnitude": 20, "unit": "PT"}, "spaceBelow": {"magnitude": 6, "unit": "PT"}},
+                     "fields": "namedStyleType,shading,spaceAbove,spaceBelow"}})
+        reqs.append({"updateTextStyle": {"range": {"startIndex": s0, "endIndex": e0 - 1},
+                     "textStyle": {"bold": True, "fontSize": {"magnitude": 20, "unit": "PT"},
+                                   "foregroundColor": {"color": {"rgbColor": {"red": 0.05, "green": 0.2, "blue": 0.55}}}},
+                     "fields": "bold,fontSize,foregroundColor"}})
+    if reqs:
+        _batch(H, reqs, doc["revisionId"])
+    log(f"order heads styled: {len(reqs) // 2}")
+
+
 def refresh_local(job):
     """Carry out Ran's new notes in the order list and the team doc, then go green."""
     if not _refresh_lock.acquire(blocking=False):
@@ -1238,6 +1294,9 @@ def refresh_local(job):
                         order_write({"ti": ti, "vals": ["", _kind_of(name), name, "—", wtxt, str(int(a.get("qty") or 1)), bc,
                                                         "", "", (f"מדיווח צוות #{it['id']} {now():%d.%m}" + (f" — {extra}" if extra else ""))]})
                         a["done_note"] = f" ✔️ נוסף להזמנה ({sups[ti]})"
+                        a["moved"] = True
+                        if rep.get("photo"):
+                            order_add_photo(H, it["id"])
                     cnt["order"] += 1
                 except Exception as ex:
                     log(f"refresh order failed: {ex}")
@@ -1262,6 +1321,9 @@ def refresh_local(job):
                     if head.startswith("⏳"):
                         done_ids.append(rid)
                     cnt["delete"] += 1
+                elif act == "order" and a.get("moved") and not head.startswith("⏳"):
+                    dels.append((t["startIndex"], ri))
+                    del_ids.append(rid)
                 elif act == "order":
                     marks.append((_cell_end(c[5]), a.get("done_note", " ✔️")))
                 elif act == "unclear":
@@ -1411,6 +1473,33 @@ def stdin_loop():
             job = {"job": line}
         if job.get("job") == "refresh":      # fast path: never waits behind a CashOnTab job
             threading.Thread(target=refresh_local, args=(job,), daemon=True).start()
+            continue
+        if job.get("job") == "order_tools":
+            def _ot(job=job):
+                try:
+                    H = {"Authorization": f"Bearer {google_token()}"}
+                    if job.get("style"):
+                        order_style_heads(H)
+                    for rid in job.get("photos", []):
+                        order_add_photo(H, int(rid))
+                    if job.get("team_delete"):
+                        ids = [str(x) for x in job["team_delete"]]
+                        team = gdoc_get(H, TEAM_DOC_ID)
+                        dels = [(t["startIndex"], ri) for h, t in odoc_tables(team)
+                                for ri, r in enumerate(t["table"]["tableRows"][1:], 1)
+                                if r["tableCells"] and _cell_txt(r["tableCells"][0]) in ids]
+                        gdoc_batch(H, TEAM_DOC_ID, [{"deleteTableRow": {"tableCellLocation": {"tableStartLocation": {"index": st},
+                                   "rowIndex": ri, "columnIndex": 0}}} for st, ri in sorted(dels, reverse=True)], team["revisionId"])
+                        rep = team_reports()
+                        for r in rep:
+                            if str(r.get("id")) in ids:
+                                r["deleted"] = True
+                        json.dump(rep, open(TEAM_REPORTS, "w"), ensure_ascii=False)
+                        publish("team_reports", len(rep), {"reports": rep[-300:]})
+                        log(f"team rows deleted: {ids}")
+                except Exception:
+                    log(traceback.format_exc())
+            threading.Thread(target=_ot, daemon=True).start()
             continue
         if job.get("job") == "refresh_done":
             threading.Thread(target=refresh_done, args=(job,), daemon=True).start()
