@@ -1234,6 +1234,70 @@ def order_style_heads(H):
     log(f"order heads styled: {len(reqs) // 2}")
 
 
+
+GLASS_HEAD = "🛡️ מדבקות רגילות מאולפון — מצטברות עד 8 ואז מזמינים חבילה"
+
+
+def split_glass(H):
+    """Regular glass protectors (counted to 8) move from the Allphone table to their own table under its own heading."""
+    with _order_lock:
+        doc = odoc_get(H)
+        tabs = odoc_tables(doc)
+        if any(h and GLASS_HEAD in _ptext(h) for h, _ in tabs):
+            gi = next(i for i, (h, _) in enumerate(tabs) if h and GLASS_HEAD in _ptext(h))
+        else:
+            h0, t0 = tabs[0]
+            # after the Allphone table and the paragraph that follows it
+            body = doc["body"]["content"]
+            k = next(i for i, el in enumerate(body) if el.get("startIndex") == t0["startIndex"])
+            at = body[k + 1]["endIndex"] if k + 1 < len(body) and "paragraph" in body[k + 1] else t0["endIndex"]
+            title = GLASS_HEAD + " (0)\n"
+            _batch(H, [{"insertText": {"location": {"index": at}, "text": title}},
+                       {"updateParagraphStyle": {"range": {"startIndex": at, "endIndex": at + len(title)},
+                                                 "paragraphStyle": {"namedStyleType": "HEADING_2"}, "fields": "namedStyleType"}},
+                       {"insertTable": {"rows": 1, "columns": 10, "location": {"index": at + len(title)}}}],
+                   doc["revisionId"])
+            doc = odoc_get(H)
+            tabs = odoc_tables(doc)
+            gi = next(i for i, (h, _) in enumerate(tabs) if h and GLASS_HEAD in _ptext(h))
+            hdr = ["#", "סוג", "מוצר", "במלאי", "רצוי", "להזמין", "ברקוד", "🛒 בסל", "✅ הזמנתי", "📝 הערה"]
+            cells = tabs[gi][1]["table"]["tableRows"][0]["tableCells"]
+            reqs = []
+            for ci in reversed(range(10)):
+                s0 = cells[ci]["content"][0]["startIndex"]
+                reqs.append({"insertText": {"location": {"index": s0}, "text": hdr[ci]}})
+            _batch(H, reqs, doc["revisionId"])
+            doc = odoc_get(H)
+            tabs = odoc_tables(doc)
+    moving = []
+    t0 = tabs[0][1]
+    for r in t0["table"]["tableRows"][1:]:
+        c = r["tableCells"]
+        if len(c) < 10:
+            continue
+        if _cell_txt(c[1]) == "מדבקה" and _cell_txt(c[2]).startswith("זכוכית רגילה"):
+            moving.append([_cell_txt(x) for x in c[:10]])
+    for v in moving:
+        v[0] = ""
+        order_write({"ti": gi, "vals": v})
+    with _order_lock:
+        doc = odoc_get(H)
+        tabs = odoc_tables(doc)
+        t0 = tabs[0][1]
+        dels = [ri for ri, r in enumerate(t0["table"]["tableRows"][1:], 1)
+                if len(r["tableCells"]) >= 10 and _cell_txt(r["tableCells"][1]) == "מדבקה"
+                and _cell_txt(r["tableCells"][2]).startswith("זכוכית רגילה")]
+        if dels:
+            _batch(H, [{"deleteTableRow": {"tableCellLocation": {"tableStartLocation": {"index": t0["startIndex"]},
+                        "rowIndex": ri, "columnIndex": 0}}} for ri in sorted(dels, reverse=True)], doc["revisionId"])
+            doc = odoc_get(H)
+            fx = odoc_fix_numbers(doc)
+            if fx:
+                _batch(H, [q for _, rq in sorted(fx, key=lambda x: -x[0]) for q in rq], doc["revisionId"])
+    order_style_heads(H)
+    log(f"split glass: moved {len(moving)}")
+
+
 def refresh_local(job):
     """Carry out Ran's new notes in the order list and the team doc, then go green."""
     if not _refresh_lock.acquire(blocking=False):
@@ -1509,6 +1573,8 @@ def stdin_loop():
             def _ot(job=job):
                 try:
                     H = {"Authorization": f"Bearer {google_token()}"}
+                    if job.get("split_glass"):
+                        split_glass(H)
                     if job.get("style"):
                         order_style_heads(H)
                     for rid in job.get("photos", []):
