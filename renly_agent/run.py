@@ -1630,6 +1630,10 @@ def stdin_loop():
                     log(traceback.format_exc())
             threading.Thread(target=_ot, daemon=True).start()
             continue
+        if job.get("job") in ("glass_build", "glass_weekly"):
+            fn = allphone_glass_build if job["job"] == "glass_build" else allphone_glass_weekly
+            threading.Thread(target=lambda fn=fn: _safe(fn), daemon=True).start()
+            continue
         if job.get("job") == "refresh_done":
             threading.Thread(target=refresh_done, args=(job,), daemon=True).start()
             continue
@@ -1639,6 +1643,163 @@ def stdin_loop():
         jobs.put(job)
 
 
+
+# ---------------------------------------------------------------- Allphone screen-protector catalog
+GLASS_TAB = "מגני מסך אולפון"
+GLASS_KNOWN = "/data/allphone_glass_known.json"
+GLASS_SKIP_RE = re.compile(r"מכונ|ג[׳'’]ל|ניקוי|באנדל")
+
+
+def glass_type(name):
+    n = name.lower()
+    if "מארז" in name and ("פרימיום" in name or "premium" in n):
+        return "זכוכית רגילה (מארז 10)"
+    if "privacy" in n or "פרטיות" in name:
+        return "זכוכית מלאה פרטיות"
+    if "עדש" in name or "lens" in n or "מצלמ" in name:
+        return "מגן עדשות"
+    if "uv" in n:
+        return "זכוכית UV"
+    if "סיליקון" in name:
+        return "סיליקון"
+    if "מלאה" in name:
+        return "זכוכית מלאה"
+    if "זכוכית" in name:
+        return "זכוכית רגילה"
+    return "אחר"
+
+
+def glass_model(name):
+    m = re.search(r"ל-\s*(.+)$", name)
+    return (m.group(1) if m else "").strip()
+
+
+def allphone_glass_fetch():
+    out, page = [], 1
+    hdr = {"User-Agent": "Mozilla/5.0 (RenlyAgent)", "Accept": "application/json"}
+    while page <= 30:
+        r = requests.get("https://allphone.co.il/wp-json/wc/store/v1/products",
+                         params={"category": 150, "per_page": 100, "page": page}, headers=hdr, timeout=60)
+        r.raise_for_status()
+        items = r.json()
+        for it in items:
+            name = re.sub(r"\s+", " ", (it.get("name") or "")).replace("&#8211;", "–").replace("&#8217;", "’").strip()
+            if GLASS_SKIP_RE.search(name):
+                continue
+            pr = it.get("prices") or {}
+            try:
+                price = int(pr.get("price") or 0) / 10 ** int(pr.get("currency_minor_unit") or 2)
+            except Exception:
+                price = ""
+            imgs = it.get("images") or []
+            img = (imgs[0].get("thumbnail") or imgs[0].get("src")) if imgs else ""
+            out.append({"id": str(it.get("id")), "name": name, "type": glass_type(name), "model": glass_model(name),
+                        "price": price, "stock": bool(it.get("is_in_stock")), "img": img,
+                        "url": it.get("permalink") or ""})
+        tp = int(r.headers.get("X-WP-TotalPages") or 1)
+        if page >= tp or not items:
+            break
+        page += 1
+    return out
+
+
+def _glass_row(g, note=""):
+    img = f'=IMAGE("{g["img"]}")' if g["img"] else ""
+    return [img, g["id"], g["type"], g["model"], g["name"], g["price"], "✅ יש" if g["stock"] else "❌ אזל",
+            "", note, g["url"], now().strftime("%d.%m.%Y")]
+
+
+def glass_tab_ready(H):
+    gid = _sheet_id(H, THRESH_SHEET, GLASS_TAB)
+    if gid is not None:
+        return gid
+    res = _sheets_batch(H, THRESH_SHEET, [{"addSheet": {"properties": {"title": GLASS_TAB, "index": 1,
+                        "rightToLeft": True, "gridProperties": {"frozenRowCount": 1}}}}])
+    gid = res["replies"][0]["addSheet"]["properties"]["sheetId"]
+    requests.put(f"https://sheets.googleapis.com/v4/spreadsheets/{THRESH_SHEET}/values/"
+                 f"'{GLASS_TAB}'!A1:K1", params={"valueInputOption": "RAW"}, headers=H,
+                 json={"values": [["תמונה", "מזהה אולפון", "סוג", "דגם", "שם באתר", "מחיר ₪ (באתר)",
+                                   "באולפון", "✏️ יתרה רצויה", "הערה", "קישור", "נוסף"]]}, timeout=60).raise_for_status()
+    widths = [(0, 90), (2, 170), (3, 170), (4, 360), (7, 130), (8, 220)]
+    _sheets_batch(H, THRESH_SHEET, [
+        {"repeatCell": {"range": {"sheetId": gid, "startRowIndex": 0, "endRowIndex": 1},
+                        "cell": {"userEnteredFormat": {"textFormat": {"bold": True},
+                                 "backgroundColor": {"red": 0.85, "green": 0.92, "blue": 1}}},
+                        "fields": "userEnteredFormat(textFormat,backgroundColor)"}},
+        {"repeatCell": {"range": {"sheetId": gid, "startRowIndex": 1, "endRowIndex": 3000,
+                                  "startColumnIndex": 7, "endColumnIndex": 8},
+                        "cell": {"userEnteredFormat": {"backgroundColor": {"red": 1, "green": 0.95, "blue": 0.63}}},
+                        "fields": "userEnteredFormat.backgroundColor"}},
+        {"updateDimensionProperties": {"range": {"sheetId": gid, "dimension": "ROWS", "startIndex": 1, "endIndex": 3000},
+                                       "properties": {"pixelSize": 70}, "fields": "pixelSize"}}] +
+        [{"updateDimensionProperties": {"range": {"sheetId": gid, "dimension": "COLUMNS", "startIndex": c, "endIndex": c + 1},
+                                        "properties": {"pixelSize": w}, "fields": "pixelSize"}} for c, w in widths])
+    return gid
+
+
+GLASS_ORDER = ["זכוכית רגילה (מארז 10)", "זכוכית רגילה", "זכוכית מלאה", "זכוכית מלאה פרטיות", "זכוכית UV",
+               "מגן עדשות", "סיליקון", "אחר"]
+
+
+def glass_sort_key(g):
+    t = GLASS_ORDER.index(g["type"]) if g["type"] in GLASS_ORDER else 99
+    return (t, g["model"].lower(), g["name"])
+
+
+def allphone_glass_build(job=None):
+    H = {"Authorization": f"Bearer {google_token()}"}
+    items = allphone_glass_fetch()
+    glass_tab_ready(H)
+    have = sheets_get(H, THRESH_SHEET, f"'{GLASS_TAB}'!B2:B3000")
+    have_ids = {r[0] for r in have if r}
+    new = sorted([g for g in items if g["id"] not in have_ids], key=glass_sort_key)
+    if new:
+        requests.post(f"https://sheets.googleapis.com/v4/spreadsheets/{THRESH_SHEET}/values/"
+                      f"'{GLASS_TAB}'!A:K:append", params={"valueInputOption": "USER_ENTERED",
+                      "insertDataOption": "INSERT_ROWS"}, headers=H,
+                      json={"values": [_glass_row(g) for g in new]}, timeout=120).raise_for_status()
+    json.dump(sorted({g["id"] for g in items} | have_ids), open(GLASS_KNOWN, "w"))
+    log(f"allphone glass build: {len(items)} on site, {len(new)} added")
+    return items, new
+
+
+def allphone_glass_weekly(job=None):
+    """Weekly: add new Allphone protector models and ask Ran for their desired stock."""
+    try:
+        known = set(json.load(open(GLASS_KNOWN)))
+    except Exception:
+        known = None
+    H = {"Authorization": f"Bearer {google_token()}"}
+    items = allphone_glass_fetch()
+    if len(items) < 20:
+        log(f"allphone glass weekly: only {len(items)} items read — skipping")
+        return
+    glass_tab_ready(H)
+    have = sheets_get(H, THRESH_SHEET, f"'{GLASS_TAB}'!B2:B3000")
+    have_ids = {r[0] for r in have if r}
+    new = sorted([g for g in items if g["id"] not in have_ids and (known is None or g["id"] not in known)],
+                 key=glass_sort_key)
+    if new:
+        requests.post(f"https://sheets.googleapis.com/v4/spreadsheets/{THRESH_SHEET}/values/"
+                      f"'{GLASS_TAB}'!A:K:append", params={"valueInputOption": "USER_ENTERED",
+                      "insertDataOption": "INSERT_ROWS"}, headers=H,
+                      json={"values": [_glass_row(g, "🆕 חדש באולפון — מה היתרה הרצויה?") for g in new]},
+                      timeout=120).raise_for_status()
+        lines = "\n".join(f"• {g['type']} — {g['model'] or g['name']} ({'יש' if g['stock'] else 'אזל'})" for g in new[:40])
+        tg_send(f"🛡️ דגמי מגני מסך חדשים באולפון ({len(new)}):\n{lines}\n\n"
+                f"מה היתרה הרצויה לכל אחד? אפשר לכתוב בעמודה הצהובה בטאב \"{GLASS_TAB}\" וללחוץ 🔄:\n"
+                f"https://docs.google.com/spreadsheets/d/{THRESH_SHEET}/edit")
+    json.dump(sorted({g["id"] for g in items} | have_ids | (known or set())), open(GLASS_KNOWN, "w"))
+    log(f"allphone glass weekly: {len(items)} on site, {len(new)} new")
+
+
+def _safe(fn, *a):
+    try:
+        return fn(*a)
+    except Exception:
+        log(traceback.format_exc())
+
+
 def schedule_loop():
     done = set()
     while True:
@@ -1646,6 +1807,10 @@ def schedule_loop():
             opts = options()
             n = now()
             if n.weekday() != 5:  # Saturday (Mon=0 .. Sun=6) has no reports
+                tagg = f"{n.date()}-glass"
+                if n.weekday() == 6 and n.strftime("%H:%M") == "08:10" and tagg not in done:
+                    done.add(tagg)
+                    threading.Thread(target=lambda: _safe(allphone_glass_weekly), daemon=True).start()
                 tagc = f"{n.date()}-catalog"
                 if n.strftime("%H:%M") == "07:40" and tagc not in done:
                     done.add(tagc)
