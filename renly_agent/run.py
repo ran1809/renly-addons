@@ -839,12 +839,14 @@ def refresh_fire(job):
 
 # ---------------------------------------------------------------- 🔄 refresh, done inside the add-on (Claude via HA AI task)
 REFRESH_SEEN = "/data/refresh_seen.json"
+STOCK_REQ = []
 SYS_NOTE_RE = re.compile(r"^(נוסף מהבוט|מדיווח צוות|❌ חסר אצל|📦 הוזמן|בקופה:)")
 _refresh_lock = threading.Lock()
 REFRESH_AI_PROMPT = """אתה העוזר של רן, בעל חנות סלולר. רן כתב הערות בעמודת ההערות במסמכים שלו, וכל הערה היא הוראה לשורה שלה בלבד.
 לכל פריט ברשימה החלט מה רן מבקש. החזר רק JSON: {"items":[{"i":<מספר>,"action":"...","qty":<מספר או null>,"supplier":"<שם ספק או ריק>","field":"<או ריק>","value":"<או ריק>","note_text":"<או ריק>","reason":"<קצר בעברית>"}]}
 פעולות אפשריות:
-- "delete": השורה טופלה / לא רלוונטית / בדיקה / טעות / הגיע / למחוק (למשל V, ✅, וי, טופל, הגיע, בדיקה, תמחק).
+- "delete": רק כשרן אומר במפורש שהשורה טופלה / הגיעה / לא רלוונטית / בדיקה / טעות / למחוק (למשל V, ✅, וי, טופל, הגיע, בדיקה, תמחק). בקשה לבדוק או לעדכן משהו היא לעולם לא delete. בספק — unclear.
+- "stock": רן מבקש לבדוק / לעדכן את המלאי מהקופה ("תעדכן מלאי מהקופה", "תבדוק כמה יש", "המלאי לא נכון") — בפריטים מסוג order (וגם report). המלאי יימשך מהקופה והשורה תתעדכן; היא לא נמחקת.
 - "order": רן מבקש שהמוצר ייכנס לרשימת ההזמנה — בפריטים מסוג team (ו-report). כולל כל ניסוח כמו "להזמין", "תזמין 3", "תוסיף להזמנה", "תעביר לאולפון", "תעביר לספק הנכון", "שים אצל בנדה". qty = הכמות שכתב (אחרת 1). supplier = הספק אם כתב (אחרת ריק). אם רן ביקש גם לרשום משהו בהערה של השורה החדשה ברשימת ההזמנה — שים את הטקסט הזה ב-"note_text".
 - "qty": רן מבקש לשנות את הכמות להזמנה — רק בפריטים מסוג order. qty = הכמות החדשה.
 - "move": להעביר את השורה לספק אחר — רק בפריטים מסוג order. supplier = שם הספק החדש (למשל בנדה, אולפון, GSM, סטריקס, סל סיטי, לירן כהן, ייבוא).
@@ -1315,6 +1317,7 @@ def refresh_local(job):
                 if not a or not _note_pending(_cell_txt(c[5])):
                     continue
                 act = a.get("action")
+                log(f"refresh team decision: #{rid} | note: {_cell_txt(c[5])[:60]} -> {act}")
                 if act == "delete":
                     dels.append((t["startIndex"], ri))
                     del_ids.append(rid)
@@ -1391,6 +1394,13 @@ def refresh_local(job):
                         if not a:
                             continue
                         act = a.get("action")
+                        log(f"refresh order decision: {_cell_txt(c[2])[:40]} | note: {_cell_txt(c[9])[:60]} -> {act}")
+                        if act == "stock":
+                            STOCK_REQ.append({"name": _cell_txt(c[2]), "barcode": _cell_txt(c[6])})
+                            cnt["stock"] += 1
+                            continue
+                        if act == "delete":
+                            log(f"refresh deleted order row: " + " | ".join(_cell_txt(x) for x in c[:10]))
                         if act == "delete_moved":
                             if "הועבר מ" in _cell_txt(c[9]):
                                 continue          # this is the new copy
@@ -1427,6 +1437,9 @@ def refresh_local(job):
                     if fx:
                         _batch(H, [q for _, rq in sorted(fx, key=lambda x: -x[0]) for q in rq], doc["revisionId"])
         refresh_reports_apply(H, items, acts, cnt)
+        if STOCK_REQ:
+            jobs.put({"job": "bot", "cmd": "order_stock", "rows": list(STOCK_REQ)})
+            STOCK_REQ.clear()
         _, seen2, _ = refresh_collect(H)
         json.dump(seen2, open(REFRESH_SEEN, "w"), ensure_ascii=False)
         parts = []
@@ -1446,6 +1459,8 @@ def refresh_local(job):
             parts.append(f"עודכנו יתרות רצויות {cnt['desired']}")
         if cnt["exception"]:
             parts.append(f"נסגרו חריגים {cnt['exception']}")
+        if cnt["stock"]:
+            parts.append(f"בודק מלאי בקופה ל-{cnt['stock']} (מתעדכן בעוד כדקה)")
         if cnt["unclear"]:
             parts.append(f"❓ לא הבנתי {cnt['unclear']}")
         if cnt["later"]:
@@ -1473,6 +1488,15 @@ def stdin_loop():
             job = {"job": line}
         if job.get("job") == "refresh":      # fast path: never waits behind a CashOnTab job
             threading.Thread(target=refresh_local, args=(job,), daemon=True).start()
+            continue
+        if job.get("job") == "order_add":
+            def _oa(job=job):
+                try:
+                    order_write({"ti": int(job["ti"]), "vals": job["vals"]})
+                    log("order_add: ok")
+                except Exception:
+                    log(traceback.format_exc())
+            threading.Thread(target=_oa, daemon=True).start()
             continue
         if job.get("job") == "order_tools":
             def _ot(job=job):
@@ -3801,6 +3825,46 @@ def team_order_callback(data):
     return "פותח כרטיס הזמנה…"
 
 
+
+def order_stock_update(c, job):
+    """Pull stock from the register and write it into the order-list rows Ran asked about."""
+    stock = {}
+    for x in stock_now(c):
+        stock[str(x.get("code"))] = x.get("qty")
+        stock[str(x.get("barcode"))] = x.get("qty")
+    tok = google_token()
+    H = {"Authorization": f"Bearer {tok}"}
+    want = {(r.get("name"), r.get("barcode")) for r in job.get("rows", [])}
+    with _order_lock:
+        doc = odoc_get(H)
+        edits = []
+        for h, t in odoc_tables(doc):
+            for r in t["table"]["tableRows"][1:]:
+                cc = r["tableCells"]
+                if len(cc) < 10 or (_cell_txt(cc[2]), _cell_txt(cc[6])) not in want:
+                    continue
+                bc = _cell_txt(cc[6])
+                q = stock.get(bc)
+                qtxt = f"{q:g}" if q is not None else "0 (לא בדוח המלאי)"
+                qn = q or 0
+                try:
+                    des = float(_cell_txt(cc[4]))
+                    need = max(int(des - qn), 0)
+                except ValueError:
+                    des, need = None, None
+                note_add = f" ✔️ (נבדק בקופה {now():%d.%m %H:%M}: {qtxt} במלאי" + (f", להזמין {need})" if need is not None else ")")
+                e9 = _cell_end(cc[9])
+                edits.append((e9, [{"insertText": {"location": {"index": e9}, "text": note_add}}]))
+                if need is not None:
+                    s5 = cc[5]["content"][0]["startIndex"]
+                    edits.append((s5, _replace_reqs(s5, _cell_end(cc[5]), str(need))))
+                s3 = cc[3]["content"][0]["startIndex"]
+                edits.append((s3, _replace_reqs(s3, _cell_end(cc[3]), qtxt)))
+                log(f"order stock: {_cell_txt(cc[2])[:40]} -> {qtxt}")
+        if edits:
+            _batch(H, [q for _, rq in sorted(edits, key=lambda x: -x[0]) for q in rq], doc["revisionId"])
+
+
 def bot_job(c, job):
     cmd = job.get("cmd")
     try:
@@ -3809,6 +3873,9 @@ def bot_job(c, job):
             return
         if cmd == "order":
             order_job(c, job)
+            return
+        if cmd == "order_stock":
+            order_stock_update(c, job)
             return
         if cmd == "team_lookup":
             team_lookup(c, job)
