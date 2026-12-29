@@ -479,6 +479,14 @@ def do_job(job):
         os.chmod(TG_FILE, 0o600)
         status("telegram configured", name)
         return
+    if name == "team_remove":   # drop test reports
+        ids = {str(i) for i in job.get("ids", [])}
+        rep = [r for r in team_reports() if str(r.get("id")) not in ids]
+        json.dump(rep, open(TEAM_REPORTS, "w"), ensure_ascii=False)
+        publish("team_reports", len(rep), {"reports": rep[-300:]})
+        log(f"team_remove: {sorted(ids)}")
+        status("idle", name)
+        return
     if name == "team_done":   # waiting customers Ran marked in the Drive doc
         for rid in job.get("ids", []):
             team_mark_done(rid)
