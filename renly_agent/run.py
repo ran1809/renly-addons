@@ -1707,7 +1707,7 @@ def allphone_glass_fetch():
 def _glass_row(g, note=""):
     img = f'=IMAGE("{g["img"]}")' if g["img"] else ""
     return [img, g["id"], g["type"], g["model"], g["name"], g["price"], "✅ יש" if g["stock"] else "❌ אזל",
-            "", note, g["url"], now().strftime("%d.%m.%Y")]
+            "", note, (f'=HYPERLINK("{g["url"]}","🔗 לאתר")' if g["url"] else ""), now().strftime("%d.%m.%Y")]
 
 
 def glass_tab_ready(H):
