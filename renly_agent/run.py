@@ -1187,7 +1187,7 @@ def order_add_photo(H, rid):
         for h, t in odoc_tables(doc):
             for r in t["table"]["tableRows"][1:]:
                 c = r["tableCells"]
-                if len(c) < 10 or f"צוות #{rid}" not in _cell_txt(c[9]).replace("\\", ""):
+                if len(c) < 10 or not re.search(rf"צוות #{rid}(?!\d)", _cell_txt(c[9]).replace("\\", "")):
                     continue
                 at = _cell_end(c[2])
                 _batch(H, [{"insertText": {"location": {"index": at}, "text": "\n"}},
