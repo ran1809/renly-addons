@@ -1246,12 +1246,17 @@ def refresh_local(job):
             refresh_status("done", "⚠️ אין מפתח גוגל בתוסף")
             return
         H = {"Authorization": f"Bearer {tok}"}
+        cnt0 = collections.Counter()
+        try:
+            review_apply(H, cnt0)
+        except Exception as ex:
+            log(f"review apply failed: {ex}")
         items, now_seen, first = refresh_collect(H)
         refresh_collect_reports(H, items)
         refresh_collect_exceptions(H, items)
         if not items:
             json.dump(now_seen, open(REFRESH_SEEN, "w"), ensure_ascii=False)
-            refresh_status("done", "לא היו הערות חדשות" + (" (ברשימת ההזמנה — מהלחיצה הבאה)" if first else ""))
+            refresh_status("done", (f"הועברו לגיליון היתרות {cnt0['review']} פריטים" if cnt0["review"] else "לא היו הערות חדשות"))
             return
         listing = "\n".join(json.dumps({"i": i, "type": it["src"], "row": it["row"][:300], "note": it["note"][:200]},
                                        ensure_ascii=False) for i, it in enumerate(items))
@@ -1264,7 +1269,7 @@ def refresh_local(job):
                 acts[int(a.get("i"))] = a
         except Exception:
             log(f"refresh ai parse failed: {raw[:200]}")
-        cnt = collections.Counter()
+        cnt = collections.Counter(cnt0)
         # ---- team doc
         team_acts = [(it, acts.get(i, {})) for i, it in enumerate(items) if it["src"] == "team"]
         for it, a in team_acts:
@@ -1459,6 +1464,8 @@ def refresh_local(job):
             parts.append(f"עודכנו יתרות רצויות {cnt['desired']}")
         if cnt["exception"]:
             parts.append(f"נסגרו חריגים {cnt['exception']}")
+        if cnt["review"]:
+            parts.append(f"הועברו לגיליון היתרות {cnt['review']} פריטים")
         if cnt["stock"]:
             parts.append(f"בודק מלאי בקופה ל-{cnt['stock']} (מתעדכן בעוד כדקה)")
         if cnt["unclear"]:
@@ -1541,6 +1548,10 @@ def schedule_loop():
             opts = options()
             n = now()
             if n.weekday() != 5:  # Saturday (Mon=0 .. Sun=6) has no reports
+                tagc = f"{n.date()}-catalog"
+                if n.strftime("%H:%M") == "07:40" and tagc not in done:
+                    done.add(tagc)
+                    jobs.put({"job": "bot", "cmd": "catalog_new"})
                 for key in ("morning", "midday", "evening"):
                     hhmm = opts.get(f"{key}_time", "")
                     tag = f"{n.date()}-{key}"
@@ -3909,6 +3920,191 @@ def order_audit(c, job):
     log(f"order audit: {len(missing)} missing")
 
 
+
+CATALOG_KNOWN = "/data/catalog_known.json"
+REVIEW_TAB = "פריטים בלי החלטה"
+SKIP_ITEM_RE = re.compile(r"^(כללי|פריט הנחה|הנחה|הנחות|קוד למודול|תיקון$)")
+
+
+def catalog_scrape(c):
+    """All items in the register's item list (code, barcode, name, price, cost)."""
+    run_steps(c, [{"home": 1}, {"menu": "פריטים"}, {"tab": "רשימת פריטים"}, {"wait": 4}])
+    out, seen_first = {}, None
+    for page in range(400):
+        rows = c.page.evaluate("""() => [...document.querySelectorAll('tbody tr.ant-table-row')]
+            .map(tr => [...tr.querySelectorAll('td')].map(td => td.innerText.trim()))""")
+        if not rows:
+            break
+        if rows[0] == seen_first and page:
+            time.sleep(1.5)
+            rows = c.page.evaluate("""() => [...document.querySelectorAll('tbody tr.ant-table-row')]
+                .map(tr => [...tr.querySelectorAll('td')].map(td => td.innerText.trim()))""")
+            if rows[0] == seen_first:
+                break
+        seen_first = rows[0]
+        for t in rows:
+            if len(t) >= 3 and t[0]:
+                out[t[0]] = {"code": t[0], "barcode": t[1], "name": t[2],
+                             "price": re.sub(r"[^\d.]", "", t[3]) if len(t) > 3 else ""}
+        nxt = c.page.locator("li.ant-pagination-next")
+        if nxt.count() == 0 or nxt.first.get_attribute("aria-disabled") == "true":
+            break
+        nxt.first.click()
+        time.sleep(1.2)
+    log(f"catalog: {len(out)} items")
+    return list(out.values())
+
+
+def _sheet_id(H, sid, title):
+    r = requests.get(f"https://sheets.googleapis.com/v4/spreadsheets/{sid}", headers=H,
+                     params={"fields": "sheets.properties"}, timeout=60)
+    r.raise_for_status()
+    for x in r.json().get("sheets", []):
+        if x["properties"]["title"] == title:
+            return x["properties"]["sheetId"]
+    return None
+
+
+def _sheets_batch(H, sid, reqs):
+    r = requests.post(f"https://sheets.googleapis.com/v4/spreadsheets/{sid}:batchUpdate", headers=H,
+                      json={"requests": reqs}, timeout=60)
+    if not r.ok:
+        raise RuntimeError(f"sheets batch {r.status_code}: {r.text[:200]}")
+    return r.json()
+
+
+def review_tab_ready(H):
+    gid = _sheet_id(H, THRESH_SHEET, REVIEW_TAB)
+    if gid is None:
+        res = _sheets_batch(H, THRESH_SHEET, [{"addSheet": {"properties": {"title": REVIEW_TAB, "index": 0,
+                            "rightToLeft": True, "gridProperties": {"frozenRowCount": 1}}}}])
+        gid = res["replies"][0]["addSheet"]["properties"]["sheetId"]
+        sheets_put(H, THRESH_SHEET, f"'{REVIEW_TAB}'!A1:I1", [["קוד פריט", "ברקוד", "שם פריט", "מחיר",
+                   "נמכר ב-2026 (יח')", "מכירה אחרונה", "במלאי עכשיו", "✏️ יתרה רצויה (או: לא להתריע)", "הערה"]])
+        _sheets_batch(H, THRESH_SHEET, [
+            {"repeatCell": {"range": {"sheetId": gid, "startRowIndex": 0, "endRowIndex": 1},
+                            "cell": {"userEnteredFormat": {"textFormat": {"bold": True},
+                                     "backgroundColor": {"red": 0.85, "green": 0.92, "blue": 1}}},
+                            "fields": "userEnteredFormat(textFormat,backgroundColor)"}},
+            {"repeatCell": {"range": {"sheetId": gid, "startRowIndex": 1, "endRowIndex": 3000,
+                                      "startColumnIndex": 7, "endColumnIndex": 8},
+                            "cell": {"userEnteredFormat": {"backgroundColor": {"red": 1, "green": 0.95, "blue": 0.63}}},
+                            "fields": "userEnteredFormat.backgroundColor"}},
+            {"updateDimensionProperties": {"range": {"sheetId": gid, "dimension": "COLUMNS", "startIndex": 2, "endIndex": 3},
+                                           "properties": {"pixelSize": 320}, "fields": "pixelSize"}},
+            {"updateDimensionProperties": {"range": {"sheetId": gid, "dimension": "COLUMNS", "startIndex": 7, "endIndex": 8},
+                                           "properties": {"pixelSize": 230}, "fields": "pixelSize"}}])
+    return gid
+
+
+def catalog_review(c, job):
+    """One-time: every register item with no desired-stock decision, with 2026 sales and current stock."""
+    H = {"Authorization": f"Bearer {google_token()}"}
+    cat = catalog_scrape(c)
+    y0 = now().strftime("%Y-01-01")
+    res = run_steps(c, [{"home": 1}, {"menu": "דוחות מכירות"}, {"tab": "מפורט"},
+                        {"select": "דוח מכירות מפורט לפי", "option": "מסמך"}, {"range": [y0, now().strftime("%Y-%m-%d")]},
+                        {"click": "הצג דו\"ח"}, {"pdf": "sales"}])
+    sales = next((x.get("rows", []) for x in res if x.get("pdf") == "sales"), [])
+    sold, last = collections.Counter(), {}
+    for r in sales:
+        try:
+            q = float(str(r.get("qty", "0")).replace(",", ""))
+        except ValueError:
+            q = 0
+        k = str(r.get("code"))
+        sold[k] += q
+        try:
+            d = dt.datetime.strptime(r.get("date", ""), "%d/%m/%Y").date()
+            if k not in last or d > last[k]:
+                last[k] = d
+        except ValueError:
+            pass
+    stock = {}
+    for x in stock_now(c):
+        stock[str(x.get("code"))] = x.get("qty")
+        stock[str(x.get("barcode"))] = x.get("qty")
+    th = sheets_get(H, THRESH_SHEET, "'יתרות רצויות'!A1:B3000")
+    decided = {v.strip() for r in th[1:] for v in r[:2] if v and v.strip()}
+    rows = []
+    for it in cat:
+        if it["code"] in decided or (it["barcode"] and it["barcode"] in decided) or SKIP_ITEM_RE.match(it["name"]):
+            continue
+        q = stock.get(it["code"], stock.get(it["barcode"]))
+        n = sold.get(it["code"], 0)
+        rows.append([it["code"], it["barcode"], it["name"], it["price"], f"{n:g}",
+                     last[it["code"]].strftime("%d.%m.%Y") if it["code"] in last else "לא נמכר",
+                     f"{q:g}" if q is not None else "0", "", ""])
+    rows.sort(key=lambda r: -float(r[4] or 0))
+    review_tab_ready(H)
+    requests.post(f"https://sheets.googleapis.com/v4/spreadsheets/{THRESH_SHEET}/values/"
+                  f"{requests.utils.quote(chr(39) + REVIEW_TAB + chr(39) + '!A2:I3000')}:clear", headers=H, timeout=60)
+    if rows:
+        sheets_put(H, THRESH_SHEET, f"'{REVIEW_TAB}'!A2:I{len(rows) + 1}", rows)
+    json.dump(sorted({it["code"] for it in cat}), open(CATALOG_KNOWN, "w"), ensure_ascii=False)
+    publish("catalog_review", len(rows), {"catalog": len(cat), "sales_rows": len(sales),
+                                          "sold_items": sum(1 for r in rows if r[5] != "לא נמכר")})
+    log(f"catalog review: {len(rows)} items without a decision (catalog {len(cat)}, sales rows {len(sales)})")
+
+
+def catalog_new(c, job):
+    """Daily: items opened in the register since the last check go to the review tab once."""
+    try:
+        known = set(json.load(open(CATALOG_KNOWN)))
+    except Exception:
+        log("catalog new: no baseline yet")
+        return
+    H = {"Authorization": f"Bearer {google_token()}"}
+    cat = catalog_scrape(c)
+    if len(cat) < len(known) * 0.8:
+        log("catalog new: catalog read looks partial, skipping")
+        return
+    th = sheets_get(H, THRESH_SHEET, "'יתרות רצויות'!A1:B3000")
+    decided = {v.strip() for r in th[1:] for v in r[:2] if v and v.strip()}
+    new = [it for it in cat if it["code"] not in known and it["code"] not in decided
+           and not SKIP_ITEM_RE.match(it["name"])]
+    if new:
+        review_tab_ready(H)
+        sheets_append(H, THRESH_SHEET, f"'{REVIEW_TAB}'!A:I",
+                      [[it["code"], it["barcode"], it["name"], it["price"], "0", "פריט חדש", "", "",
+                        f"🆕 נפתח בקופה {now():%d.%m}"] for it in new])
+        lines = "\n".join(f"• {it['name']}" for it in new[:15])
+        tg_send(f"🆕 {len(new)} פריטים חדשים נפתחו בקופה — תן להם יתרה רצויה:\n{lines}\n\n"
+                f"📋 https://docs.google.com/spreadsheets/d/{THRESH_SHEET}/edit")
+    json.dump(sorted(known | {it["code"] for it in cat}), open(CATALOG_KNOWN, "w"), ensure_ascii=False)
+    log(f"catalog new: {len(new)} new")
+
+
+def review_apply(H, cnt):
+    """Rows Ran filled in the review tab move to the desired-stock sheet."""
+    try:
+        rows = sheets_get(H, THRESH_SHEET, f"'{REVIEW_TAB}'!A1:I3000")
+    except Exception:
+        return
+    gid = _sheet_id(H, THRESH_SHEET, REVIEW_TAB)
+    done, add = [], []
+    for i, r in enumerate(rows[1:], 1):
+        r = r + [""] * (9 - len(r))
+        v = r[7].strip()
+        if not v:
+            continue
+        if re.fullmatch(r"\d+(\.\d+)?", v):
+            d = int(float(v))
+            rule = "להתריע כשנגמר (0)" if d <= 1 else f"להתריע מתחת ל-{d}"
+            add.append([r[0], r[1], r[2], "", r[6], str(d), rule, f"מרשימת 'בלי החלטה' {now():%d.%m}"])
+        elif re.search(r"לא\s*להתריע|לא\s*רלוונטי|לא$", v):
+            add.append([r[0], r[1], r[2], "", r[6], "", "לא להתריע", f"מרשימת 'בלי החלטה' {now():%d.%m}"])
+        else:
+            continue
+        done.append(i)
+    if add:
+        sheets_append(H, THRESH_SHEET, "'יתרות רצויות'!A:H", add)
+        _sheets_batch(H, THRESH_SHEET, [{"deleteDimension": {"range": {"sheetId": gid, "dimension": "ROWS",
+                      "startIndex": i, "endIndex": i + 1}}} for i in sorted(done, reverse=True)])
+        cnt["review"] += len(add)
+        log(f"review: {len(add)} moved to the desired-stock sheet")
+
+
 def bot_job(c, job):
     cmd = job.get("cmd")
     try:
@@ -3917,6 +4113,12 @@ def bot_job(c, job):
             return
         if cmd == "order":
             order_job(c, job)
+            return
+        if cmd == "catalog_review":
+            catalog_review(c, job)
+            return
+        if cmd == "catalog_new":
+            catalog_new(c, job)
             return
         if cmd == "order_audit":
             order_audit(c, job)
