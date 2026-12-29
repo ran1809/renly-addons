@@ -3510,8 +3510,9 @@ def odoc_fix_numbers(doc):
                 txt = el.get("textRun", {}).get("content", "")
                 m = re.search(r"\((\d+)\)\s*$", txt)
                 if m and int(m.group(1)) != count:
-                    s = el["startIndex"] + m.start(1)
-                    edits.append((s, _replace_reqs(s, el["startIndex"] + m.end(1), str(count))))
+                    u16 = lambda k: len(txt[:k].encode("utf-16-le")) // 2
+                    s = el["startIndex"] + u16(m.start(1))
+                    edits.append((s, _replace_reqs(s, el["startIndex"] + u16(m.end(1)), str(count))))
     return edits
 
 
