@@ -1252,10 +1252,11 @@ def split_glass(H):
             k = next(i for i, el in enumerate(body) if el.get("startIndex") == t0["startIndex"])
             at = body[k + 1]["endIndex"] if k + 1 < len(body) and "paragraph" in body[k + 1] else t0["endIndex"]
             title = GLASS_HEAD + " (0)\n"
+            tl = len(title.encode("utf-16-le")) // 2
             _batch(H, [{"insertText": {"location": {"index": at}, "text": title}},
-                       {"updateParagraphStyle": {"range": {"startIndex": at, "endIndex": at + len(title)},
+                       {"updateParagraphStyle": {"range": {"startIndex": at, "endIndex": at + tl},
                                                  "paragraphStyle": {"namedStyleType": "HEADING_2"}, "fields": "namedStyleType"}},
-                       {"insertTable": {"rows": 1, "columns": 10, "location": {"index": at + len(title)}}}],
+                       {"insertTable": {"rows": 1, "columns": 10, "location": {"index": at + tl}}}],
                    doc["revisionId"])
             doc = odoc_get(H)
             tabs = odoc_tables(doc)
