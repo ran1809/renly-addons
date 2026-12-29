@@ -490,6 +490,17 @@ def do_job(job):
         log(f"team_remove: {sorted(ids)}")
         status("idle", name)
         return
+    if name == "team_repush":   # put reports back into the Drive doc
+        ids = {str(i) for i in job.get("ids", [])}
+        rep = team_reports()
+        for r in rep:
+            if str(r.get("id")) in ids:
+                r.pop("deleted", None)
+                drive_push(dict(r), force=True)
+        json.dump(rep, open(TEAM_REPORTS, "w"), ensure_ascii=False)
+        publish("team_reports", len(rep), {"reports": rep[-300:]})
+        status("idle", name)
+        return
     if name == "team_done":   # waiting customers Ran marked in the Drive doc
         for rid in job.get("ids", []):
             team_mark_done(rid)
@@ -1941,7 +1952,7 @@ def stage_photo(rid):
     return url, dst
 
 
-def drive_push(e):
+def drive_push(e, force=False):
     """Write a team report straight into the Drive team document."""
     for attempt in range(3):
         try:
@@ -1960,7 +1971,7 @@ def drive_push(e):
                         last, last_txt = int(m.group(1)), m.group(0)
                         break
                 rid = int(e.get("id") or 0)
-                if rid <= last:
+                if rid <= last and not force:
                     return
                 head = "הערות כלליות"
                 for k, h in TEAM_HEADS:
@@ -1995,7 +2006,7 @@ def drive_push(e):
                                                            "objectSize": {"width": {"magnitude": 110, "unit": "PT"}}}})
                     if cells[ci]:
                         reqs.append({"insertText": {"location": {"index": s_end + 2 + 2 * ci}, "text": cells[ci]}})
-                if last_txt:
+                if last_txt and rid > last:
                     reqs.append({"replaceAllText": {"containsText": {"text": last_txt, "matchCase": True},
                                                     "replaceText": f"last_id: {rid}"}})
                 r = requests.post(base + ":batchUpdate", headers=H, timeout=30,
