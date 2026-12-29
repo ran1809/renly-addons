@@ -481,7 +481,10 @@ def do_job(job):
         return
     if name == "team_remove":   # drop test reports
         ids = {str(i) for i in job.get("ids", [])}
-        rep = [r for r in team_reports() if str(r.get("id")) not in ids]
+        rep = team_reports()   # keep the ids (the Drive doc tracks the last id); just hide them
+        for r in rep:
+            if str(r.get("id")) in ids:
+                r["deleted"] = True
         json.dump(rep, open(TEAM_REPORTS, "w"), ensure_ascii=False)
         publish("team_reports", len(rep), {"reports": rep[-300:]})
         log(f"team_remove: {sorted(ids)}")
@@ -2142,7 +2145,7 @@ def team_loop():
 
 
 def msg_team(days=7):
-    rep = team_reports()
+    rep = [r for r in team_reports() if not r.get("deleted")]
     cut = now() - dt.timedelta(days=days)
     def when(r):
         try:
