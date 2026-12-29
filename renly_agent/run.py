@@ -889,7 +889,7 @@ def gdoc_batch(H, doc_id, reqs, rev):
 
 def _note_pending(t):
     t = (t or "").strip()
-    return bool(t) and not t.endswith("✔️") and "❓" not in t
+    return bool(t) and "✔️" not in t and "❓" not in t
 
 
 def _cell_end(cell):
@@ -1227,6 +1227,7 @@ def refresh_local(job):
                         ti = next((k for k, n in enumerate(sups) if "לא משויך" in n), len(sups) - 1)
                     if odoc_find(doc, bc, name):
                         a["done_note"] = " ✔️ כבר ברשימת ההזמנה"
+                        cnt["order"] -= 1
                     else:
                         want = t.get("t") if t else None
                         wtxt = f"{float(want):g}" if want not in (None, "") else "—"
@@ -3253,7 +3254,7 @@ def odoc_find(doc, barcode, name):
             if len(cells) < 7:
                 continue
             bc, nm = _cell_txt(cells[6]), _cell_txt(cells[2])
-            if (barcode and bc == barcode) or (name and nm and nm == name):
+            if (barcode and bc == barcode) or (not barcode and name and nm and nm == name):
                 return {"n": _cell_txt(cells[0]), "qty": _cell_txt(cells[5]), "name": nm}
     return None
 
