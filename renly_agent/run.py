@@ -754,7 +754,7 @@ def refresh_doc_lines(state):
                 n = len(txt.encode("utf-16-le")) // 2
                 reqs += [{"insertText": {"location": {"index": start}, "text": txt}},
                          {"updateTextStyle": {"range": {"startIndex": start, "endIndex": start + n},
-                                              "textStyle": {"bold": state != "idle", "link": None,
+                                              "textStyle": {"bold": state != "idle",
                                                             "fontSize": {"magnitude": 13 if state != "idle" else 11, "unit": "PT"},
                                                             "foregroundColor": {"color": {"rgbColor": rgb}}},
                                               "fields": "bold,link,fontSize,foregroundColor"}}]
