@@ -3519,6 +3519,61 @@ def order_send_card(key):
         pass
 
 
+
+_NORM_RX = [(r"ג['׳\"]?יגה|גיגה|ג['׳]?יגה|giga|ג\"ב|ג״ב", "gb"), (r"ז[י]?כרון", "זכרון"), (r"טייפ[\s\-]?סי|type[\s\-]?c|טייפסי", "typec"),
+            (r"אייפון|איפון", "iphone"), (r"סמסונג", "samsung"), (r"מיקרו\s?sd|micro\s?sd", "sd"), (r"(\d+)\s*(gb|tb)", r"\1\2"),
+            (r"[\"'׳״`.,()\\/\-—]+", " ")]
+
+
+def norm_name(t):
+    t = (t or "").lower()
+    for rx, rep in _NORM_RX:
+        t = re.sub(rx, rep, t)
+    return [w for w in t.split() if w and w not in ("של", "מבית", "עם", "ל", "ה")]
+
+
+def fuzzy_score(q_tokens, name):
+    n = " ".join(norm_name(name))
+    if not q_tokens:
+        return 0
+    hit = sum(1 for w in q_tokens if w in n)
+    return hit / len(q_tokens)
+
+
+def local_candidates(q, limit=6):
+    """Items we already know (desired-stock sheet) whose name matches the words Ran typed, spelling-tolerant."""
+    try:
+        th = json.load(open(THRESH_FILE))
+    except Exception:
+        th = []
+    qt = norm_name(q)
+    scored = []
+    for x in th:
+        nm = str(x.get("n") or "")
+        if not nm:
+            continue
+        sc = fuzzy_score(qt, nm)
+        if sc >= 0.67:
+            scored.append((sc, nm, x))
+    scored.sort(key=lambda z: -z[0])
+    return [x for _, _, x in scored[:limit]]
+
+
+def odoc_find_fuzzy(doc, name):
+    qt = norm_name(name)
+    best = None
+    for ti, (h, t) in enumerate(odoc_tables(doc)):
+        for r in t["table"]["tableRows"][1:]:
+            cells = r["tableCells"]
+            if len(cells) < 7:
+                continue
+            nm = _cell_txt(cells[2])
+            sc = fuzzy_score(qt, nm)
+            if sc >= 0.75 and (not best or sc > best[0]):
+                best = (sc, {"n": _cell_txt(cells[0]), "qty": _cell_txt(cells[5]), "name": nm, "ti": ti})
+    return best[1] if best else None
+
+
 def order_job(c, job):
     q, qty = parse_order_q(job.get("q", ""))
     if not q:
@@ -3533,6 +3588,37 @@ def order_job(c, job):
     items = items_search(c, q)
     if not items and job.get("alt"):
         items = items_search(c, job["alt"])
+    if not items:
+        nq = " ".join(norm_name(q))
+        if nq and nq != q.lower():
+            items = items_search(c, nq)
+    if not items:      # spelling-tolerant: known items from the desired-stock sheet, searched by their code
+        seen = set()
+        for x in local_candidates(q):
+            code = str(x.get("c") or x.get("b") or "")
+            if not code or code in seen:
+                continue
+            seen.add(code)
+            for it in items_search(c, code):
+                if it not in items:
+                    items.append(it)
+            if len(items) >= 6:
+                break
+        if not items:   # also the order list itself: same product already written there with a barcode
+            qt = norm_name(q)
+            for h, t in odoc_tables(doc):
+                for r in t["table"]["tableRows"][1:]:
+                    cc = r["tableCells"]
+                    if len(cc) < 7:
+                        continue
+                    bc = _cell_txt(cc[6])
+                    if re.fullmatch(r"\d{4,}", bc) and fuzzy_score(qt, _cell_txt(cc[2])) >= 0.75 and bc not in seen:
+                        seen.add(bc)
+                        for it in items_search(c, bc):
+                            if it not in items:
+                                items.append(it)
+        if items:
+            log(f"order: found by spelling-tolerant match for '{q}': {len(items)}")
     try:
         th = json.load(open(THRESH_FILE))
     except Exception:
@@ -3551,7 +3637,7 @@ def order_job(c, job):
         is_code = bool(re.fullmatch(r"[\dA-Za-z]{6,}", q))
         ORDER_PEND[key] = {"name": q, "barcode": q if is_code else "", "qty": qty, "stock": "0 (לא בקופה)",
                            "want": "—", "kind": _kind_of(q), "sups": sups, "guess": len(sups) - 1,
-                           "dup": odoc_find(doc, q if is_code else "", q)}
+                           "dup": odoc_find(doc, q if is_code else "", q) or odoc_find_fuzzy(doc, q)}
         tg_send(f"🔎 לא מצאתי בקופה „{q}”. אפשר להוסיף אותו לרשימה כמו שכתבת:")
         order_send_card(key)
         return
