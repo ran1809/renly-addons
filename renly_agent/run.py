@@ -1684,7 +1684,8 @@ def allphone_glass_fetch():
         items = r.json()
         for it in items:
             name = re.sub(r"\s+", " ", (it.get("name") or "")).replace("&#8211;", "–").replace("&#8217;", "’").strip()
-            if GLASS_SKIP_RE.search(name):
+            name = name.replace("Sasmung", "Samsung")
+            if GLASS_SKIP_RE.search(name) or not glass_model(name):
                 continue
             pr = it.get("prices") or {}
             try:
