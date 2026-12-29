@@ -484,6 +484,15 @@ def do_job(job):
             team_mark_done(rid)
         status("idle", name)
         return
+    if name == "menus":   # push the current keyboards so new buttons show up
+        tc = team_state().get("chat_id")
+        if tc and job.get("team", True):
+            team_send(tc, job.get("team_text") or "🆕 התפריט עודכן — יש כפתור חדש: „🧾 שחזור חשבונית”.\n"
+                      "אפשר לחפש לפי מספר חשבונית, 4 ספרות אחרונות של אשראי, סכום, תאריך, שם לקוח או הערה / IMEI.")
+        if job.get("ran", True):
+            tg_send(job.get("ran_text") or "🆕 התפריט עודכן — יש כפתור חדש: „➕ הוסף להזמנה”.", keyboard=True)
+        status("idle", name)
+        return
     if name == "team_check":
         tok = (options().get("team_bot_token") or "").strip()
         if not tok:
