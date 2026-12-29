@@ -657,12 +657,21 @@ REFRESH_PAGE = """<!doctype html><html lang="he" dir="rtl"><head><meta charset="
 <style>body{font-family:Arial,sans-serif;background:#f4f6fb;margin:0;display:flex;min-height:100vh;align-items:center;justify-content:center}
 .c{background:#fff;border-radius:16px;padding:32px 28px;box-shadow:0 4px 20px #0001;text-align:center;max-width:360px}
 h1{font-size:26px;margin:0 0 12px}p{font-size:17px;color:#444;margin:6px 0}</style></head>
-<body><div class="c"><h1 id="t">⏳ שולח…</h1><p id="m"></p></div><script>
+<body><div class="c"><div id="d" style="font-size:64px">🔴</div><h1 id="t">שולח…</h1><p id="m"></p></div><script>
+var S="__STATUS__",t0=Date.now(),el=function(i){return document.getElementById(i)};
+function show(st){
+ if(st&&st.state=="done"&&st.ts*1000>t0-15000){el("d").textContent="🟢";el("t").textContent="הסנכרון בוצע";
+  el("m").innerHTML="עודכן ב-"+st.at+(st.summary?"<br>"+st.summary:"")+"<br>אפשר להמשיך לעבוד.";document.body.style.background="#e9f9ee";return true;}
+ if(st&&st.state=="error"){el("d").textContent="⚠️";el("t").textContent="לא הצלחתי להתחיל";el("m").textContent="נסה שוב בעוד דקה.";return true;}
+ el("d").textContent="🔴";el("t").textContent="מעדכן… חכה לירוק";
+ var mn=Math.floor((Date.now()-t0)/60000);
+ el("m").textContent=mn>=8?"לוקח יותר זמן מהרגיל — אפשר להשאיר את הדף פתוח":"בדרך כלל 3–5 דקות. אל תשנה הערות בינתיים.";
+ return false;}
+function poll(){fetch(S+"?"+Date.now(),{cache:"no-store"}).then(function(r){return r.json()}).then(function(st){if(!show(st))setTimeout(poll,8000)})
+ .catch(function(){setTimeout(poll,8000)});}
 fetch("/api/webhook/__HOOK__",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({src:location.hash.slice(1)})})
-.then(function(r){if(!r.ok)throw 0;document.getElementById("t").textContent="✅ התחלתי לעדכן";
-document.getElementById("m").innerHTML="תוך 3–5 דקות כל ההערות שלך יבוצעו בכל הדפים.<br>אפשר לסגור את הדף.";})
-.catch(function(){document.getElementById("t").textContent="❌ לא הצלחתי";
-document.getElementById("m").textContent="הבית החכם לא ענה. נסה שוב בעוד דקה.";});
+.then(function(r){if(!r.ok)throw 0;show(null);setTimeout(poll,5000);})
+.catch(function(){el("d").textContent="⚠️";el("t").textContent="לא הצלחתי";el("m").textContent="הבית החכם לא ענה. נסה שוב בעוד דקה.";});
 </script></body></html>"""
 
 
@@ -684,7 +693,9 @@ def refresh_setup(job):
     json.dump(st, open(REFRESH_FILE, "w"))
     os.makedirs(WWW_DIR, exist_ok=True)
     page = f"refresh-{hook[:16]}.html"
-    open(f"{WWW_DIR}/{page}", "w", encoding="utf-8").write(REFRESH_PAGE.replace("__HOOK__", hook))
+    open(f"{WWW_DIR}/{page}", "w", encoding="utf-8").write(
+        REFRESH_PAGE.replace("__HOOK__", hook).replace("__STATUS__", f"/local/rt/refresh-status-{hook[:16]}.json"))
+    refresh_status("idle")
     try:
         base = open(PUBLIC_URL_FILE).read().strip().rstrip("/")
     except Exception:
@@ -692,6 +703,83 @@ def refresh_setup(job):
     url = f"{base}/local/rt/{page}" if base else ""
     log(f"refresh setup: page written, public url {'set' if base else 'MISSING'}")
     publish("refresh", st.get("last_result", "ready"), {"url": url, "last_fired": st.get("last_fired", "")})
+
+
+REFRESH_LINE_KEY = "🔄 עדכן עכשיו"
+REFRESH_DOCS = None   # filled lazily: order list + team doc (the service account can edit both)
+
+
+def refresh_status(state, summary=""):
+    st = refresh_state()
+    hook = st.get("hook", "")
+    if not hook:
+        return
+    data = {"state": state, "ts": int(time.time()), "at": now().strftime("%d.%m %H:%M"), "summary": summary[:300]}
+    try:
+        os.makedirs(WWW_DIR, exist_ok=True)
+        open(f"{WWW_DIR}/refresh-status-{hook[:16]}.json", "w", encoding="utf-8").write(json.dumps(data, ensure_ascii=False))
+    except Exception as e:
+        log(f"refresh status write failed: {type(e).__name__}")
+    threading.Thread(target=refresh_doc_lines, args=(state,), daemon=True).start()
+
+
+def refresh_doc_lines(state):
+    """Show 🔴 / 🟢 next to the 🔄 button line in the order list and the team doc."""
+    tok = google_token()
+    if not tok:
+        return
+    H = {"Authorization": f"Bearer {tok}"}
+    t = now().strftime("%d.%m %H:%M")
+    if state == "running":
+        txt, rgb = f" ← 🔴 מעדכן… (התחיל {t}) — חכה לירוק", {"red": 0.85, "green": 0.1, "blue": 0.1}
+    elif state == "done":
+        txt, rgb = f" ← 🟢 הסנכרון בוצע {t} — אפשר להמשיך לעבוד", {"red": 0.05, "green": 0.55, "blue": 0.2}
+    else:
+        txt, rgb = " ← לחץ אחרי שכתבת הערות, ותוך 3–5 דקות הכול מבוצע בכל הדפים", {"red": 0.3, "green": 0.3, "blue": 0.3}
+    fields = "revisionId,body(content(startIndex,endIndex,paragraph(elements(startIndex,endIndex,textRun(content)))))"
+    for doc_id in (ORDER_DOC_ID, TEAM_DOC_ID):
+        try:
+            d = requests.get(f"https://docs.googleapis.com/v1/documents/{doc_id}", headers=H,
+                             params={"fields": fields}, timeout=60).json()
+            for el in d.get("body", {}).get("content", [])[:12]:
+                els = (el.get("paragraph") or {}).get("elements") or []
+                full = "".join((x.get("textRun") or {}).get("content", "") for x in els)
+                if not full.startswith(REFRESH_LINE_KEY):
+                    continue
+                start = el["startIndex"] + len(REFRESH_LINE_KEY.encode("utf-16-le")) // 2
+                end = el["endIndex"] - 1
+                reqs = []
+                if end > start:
+                    reqs.append({"deleteContentRange": {"range": {"startIndex": start, "endIndex": end}}})
+                n = len(txt.encode("utf-16-le")) // 2
+                reqs += [{"insertText": {"location": {"index": start}, "text": txt}},
+                         {"updateTextStyle": {"range": {"startIndex": start, "endIndex": start + n},
+                                              "textStyle": {"bold": state != "idle", "link": None,
+                                                            "fontSize": {"magnitude": 13 if state != "idle" else 11, "unit": "PT"},
+                                                            "foregroundColor": {"color": {"rgbColor": rgb}}},
+                                              "fields": "bold,link,fontSize,foregroundColor"}}]
+                r = requests.post(f"https://docs.googleapis.com/v1/documents/{doc_id}:batchUpdate", headers=H,
+                                  json={"requests": reqs, "writeControl": {"requiredRevisionId": d["revisionId"]}}, timeout=60)
+                log(f"refresh line {state} in {doc_id[:6]}: {r.status_code}")
+                break
+        except Exception as e:
+            log(f"refresh line failed: {type(e).__name__}")
+
+
+def refresh_done(job):
+    refresh_status("done", str(job.get("summary") or ""))
+    st = refresh_state()
+    st["last_ts"] = 0          # a new click may start right away
+    st["last_result"] = "done " + now().strftime("%d.%m %H:%M")
+    json.dump(st, open(REFRESH_FILE, "w"))
+    try:
+        base = open(PUBLIC_URL_FILE).read().strip().rstrip("/")
+    except Exception:
+        base = ""
+    hook = st.get("hook", "")
+    publish("refresh", st["last_result"], {"url": f"{base}/local/rt/refresh-{hook[:16]}.html" if base and hook else "",
+                                           "last_fired": st.get("last_fired", "")})
+    log("refresh: done")
 
 
 def refresh_fire(job):
@@ -706,6 +794,7 @@ def refresh_fire(job):
         return
     if not rurl or not rtok:
         res = "missing routine_url / routine_token"
+        refresh_status("error")
     else:
         try:
             r = requests.post(rurl, timeout=30, headers={
@@ -717,6 +806,11 @@ def refresh_fire(job):
             res = f"fired {r.status_code}"
             if r.ok:
                 st["last_ts"] = t
+                st["last_result"] = res
+                json.dump(st, open(REFRESH_FILE, "w"))
+                refresh_status("running")
+            else:
+                refresh_status("error")
         except Exception as e:
             res = f"error {type(e).__name__}"
     st["last_result"] = res
@@ -745,6 +839,9 @@ def stdin_loop():
             job = {"job": line}
         if job.get("job") == "refresh":      # fast path: never waits behind a CashOnTab job
             threading.Thread(target=refresh_fire, args=(job,), daemon=True).start()
+            continue
+        if job.get("job") == "refresh_done":
+            threading.Thread(target=refresh_done, args=(job,), daemon=True).start()
             continue
         if job.get("job") == "setup_refresh":
             threading.Thread(target=refresh_setup, args=(job,), daemon=True).start()
