@@ -2030,6 +2030,7 @@ def team_save(kind, who, text, photo=None):
             T_ASKED: "🙋 צוות רנלי — לקוח ביקש מוצר שאין", T_MISSING: "📦 צוות רנלי — פריט חסר",
             T_NOTE: "📝 צוות רנלי — הערה כללית"}[kind]
     msg = f"{head}\nמדווח: {who}\n{text or '(תמונה)'}" + (f"\nברקוד: {e['barcode']}" if e.get("barcode") else "")
+    msg += f"\n\n📄 דיווחי צוות: https://docs.google.com/document/d/{TEAM_DOC_ID}/edit"
     if kind == T_WAITING:
         msg += "\n\nיישאר ברשימה עד שתסמן שהלקוח עודכן."
         inline = {"inline_keyboard": [[{"text": "✅ הלקוח עודכן", "callback_data": f"wait:{e['id']}"}]]}
@@ -2809,6 +2810,7 @@ def team_lookup(c, job):
             q_ = stock.get(it["code"], stock.get(it["barcode"]))
             lines.append(f"• {it['name']}\n   ברקוד {it['barcode']} | במלאי {q_:g}" if q_ is not None else f"• {it['name']}\n   ברקוד {it['barcode']} | במלאי 0")
         kb = [[{"text": f"➕ להזמנה: {it['name'][:30]}", "callback_data": f"tord:{rid}:{i}"}] for i, it in enumerate(items[:3])]
+        lines.append(f"\n📄 דיווחי צוות: https://docs.google.com/document/d/{TEAM_DOC_ID}/edit")
         tg_send("\n".join(lines), inline={"inline_keyboard": kb})
         if job.get("chat") and (len(items) == 1 or src == "ברקוד"):
             team_send(job["chat"], f"🔎 דיווח #{rid} זוהה בקופה: {items[0]['name']} (ברקוד {items[0]['barcode']})")
