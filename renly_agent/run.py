@@ -1702,6 +1702,75 @@ def voice_thread(m, order=False):
     threading.Thread(target=run, daemon=True).start()
 
 
+
+MEDIA_TMP = "/media/renly_tmp"
+PHOTO_PROMPT = """זו תמונה שרן (בעל חנות סלולר) צילם של מוצר בחנות, כדי למצוא אותו בקופה.
+קרא כל טקסט שרואים: מדבקה (גם מדבקה שחורה עם קוד או שם), שם מותג, דגם, קוד מוצר, תאימות (למשל iPhone 16 Pro), צבע.
+החזר רק JSON בשורה אחת, בלי שום טקסט נוסף:
+{"q": "<מילות חיפוש קצרות לקופה: הקוד או הדגם המדויק אם רואים אותו, אחרת סוג+מותג+דגם, עד 5 מילים>",
+ "alt": "<חיפוש חלופי קצר יותר, או ריק>",
+ "desc": "<תיאור קצר בעברית של מה שרואים, עד 12 מילים>"}
+אם אין מוצר בתמונה: {"q": "", "alt": "", "desc": "<מה רואים>"}"""
+
+
+def ha_ai_image(prompt, data):
+    """Ask the HA AI task about a photo (saved briefly under /media so HA can attach it)."""
+    import secrets
+    os.makedirs(MEDIA_TMP, exist_ok=True)
+    name = secrets.token_hex(8) + ".jpg"
+    path = f"{MEDIA_TMP}/{name}"
+    open(path, "wb").write(data)
+    try:
+        r = requests.post(f"{HA_API}/services/ai_task/generate_data?return_response",
+                          headers={"Authorization": f"Bearer {TOKEN}"},
+                          json={"task_name": "renly_photo", "entity_id": AI_ENTITY, "instructions": prompt,
+                                "attachments": [{"media_content_id": f"media-source://media_source/local/renly_tmp/{name}",
+                                                 "media_content_type": "image/jpeg"}]},
+                          timeout=120)
+        if not r.ok:
+            raise RuntimeError(f"ai {r.status_code}: {r.text[:150]}")
+        return (r.json().get("service_response") or {}).get("data") or ""
+    finally:
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+
+
+def photo_identify(data):
+    raw = ha_ai_image(PHOTO_PROMPT, data)
+    ai_usage(1)
+    m = re.search(r"\{.*\}", raw, re.S)
+    try:
+        j = json.loads(m.group(0)) if m else {}
+    except Exception:
+        j = {}
+    return (j.get("q") or "").strip(), (j.get("alt") or "").strip(), (j.get("desc") or "").strip()
+
+
+def photo_thread(data, mode):
+    """No barcode in the photo: recognise the product with Claude, then search / add to order."""
+    def run():
+        try:
+            if ai_usage() >= ai_limit():
+                tg_send("⛔ הגעת למגבלת השאלות ל-Claude החודש, אז אני לא יכול לזהות מתמונה. צלם את הברקוד או כתוב את השם.", keyboard=True)
+                return
+            q, alt, desc = photo_identify(data)
+        except Exception as e:
+            log(f"photo ai: {e}")
+            tg_send("😕 לא הצלחתי לזהות את המוצר מהתמונה. צלם את הברקוד או כתוב את השם.", keyboard=True)
+            return
+        if not q:
+            tg_send(f"📷 לא זיהיתי מוצר בתמונה{(' (' + desc + ')') if desc else ''}.\nצלם מקרוב את המדבקה או את הברקוד, או כתוב את השם.", keyboard=True)
+            return
+        tg_send(f"📷 זיהיתי: {desc or q}\n🔍 מחפש בקופה: „{q}”…")
+        if mode == "order":
+            jobs.put({"job": "bot", "cmd": "order", "q": q, "alt": alt})
+        else:
+            jobs.put({"job": "bot", "cmd": "search", "q": q, "alt": alt, "cost": mode != "stock"})
+    threading.Thread(target=run, daemon=True).start()
+
+
 def looks_like_question(text):
     return "?" in text or len(text.split()) >= 6
 
@@ -2584,6 +2653,8 @@ def order_job(c, job):
     doc = odoc_get({"Authorization": f"Bearer {tok}"})
     sups = odoc_sup_names(doc)
     items = items_search(c, q)
+    if not items and job.get("alt"):
+        items = items_search(c, job["alt"])
     try:
         th = json.load(open(THRESH_FILE))
     except Exception:
@@ -2687,6 +2758,8 @@ def bot_job(c, job):
             return
         if cmd == "search":
             text = msg_search(c, job.get("q", ""), with_cost=job.get("cost", True))
+            if job.get("alt") and text.startswith("🔎 לא מצאתי"):
+                text = msg_search(c, job["alt"], with_cost=job.get("cost", True))
         else:
             text = BOT_COMMANDS[cmd](c)
     except Exception as e:
@@ -2788,6 +2861,7 @@ def bot_loop():
                 pending = None
                 continue
             if not text and (m.get("photo") or m.get("document")):
+                data = None
                 try:
                     data = tg_photo_bytes(m)
                     codes = decode_barcodes(data) if data else []
@@ -2800,8 +2874,11 @@ def bot_loop():
                 elif codes:
                     tg_send(f"📷 זיהיתי ברקוד {codes[0]} — מחפש בקופה…")
                     jobs.put({"job": "bot", "cmd": "search", "q": codes[0], "cost": pending != "stock"})
+                elif data:
+                    tg_send("📷 אין ברקוד בתמונה — מזהה את המוצר מהתמונה…")
+                    photo_thread(data, pending or "cost")
                 else:
-                    tg_send("📷 לא מצאתי ברקוד בתמונה.\nצלם מקרוב את המדבקה עם הברקוד (ישר, עם תאורה), או כתוב את שם המוצר.")
+                    tg_send("📷 לא הצלחתי להוריד את התמונה. נסה לשלוח שוב.")
                 pending = None
                 continue
             if not text:
