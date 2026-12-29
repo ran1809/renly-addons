@@ -1968,6 +1968,8 @@ def drive_push(e):
                 rows = table["table"]["tableRows"]
                 s_end = rows[-1]["endIndex"]
                 what = (e.get("text") or "").strip()
+                if e.get("product"):
+                    what += (" — " if what else "") + f"בקופה: {e['product']}"
                 if e.get("barcode"):
                     what += (" — " if what else "") + f"ברקוד {e['barcode']}"
                 img_url, img_path = (stage_photo(rid) if e.get("photo") and attempt < 2 else (None, None))
@@ -2019,7 +2021,11 @@ def team_save(kind, who, text, photo=None):
             open(f"{TEAM_PHOTOS}/{e['id']}.jpg", "wb").write(photo)
         except Exception as ex:
             log(f"team photo save: {type(ex).__name__}")
-    threading.Thread(target=drive_push, args=(dict(e),), daemon=True).start()
+    lookup = kind in (T_MISSING, T_ASKED, T_WAITING) and (photo or (text or "").strip())
+    if lookup:
+        jobs.put({"job": "bot", "cmd": "team_lookup", "rid": e["id"], "chat": team_state().get("chat_id")})
+    else:
+        threading.Thread(target=drive_push, args=(dict(e),), daemon=True).start()
     head = {T_DEFECT: "⚠️ צוות רנלי — מוצר תקול / החזרה", T_WAITING: "⏳ צוות רנלי — לקוח מחכה למוצר",
             T_ASKED: "🙋 צוות רנלי — לקוח ביקש מוצר שאין", T_MISSING: "📦 צוות רנלי — פריט חסר",
             T_NOTE: "📝 צוות רנלי — הערה כללית"}[kind]
@@ -2747,6 +2753,95 @@ def order_callback(data):
     return ""
 
 
+
+TEAM_CANDS = {}
+
+
+def team_update(rid, **kw):
+    rep = team_reports()
+    hit = None
+    for r in rep:
+        if str(r.get("id")) == str(rid):
+            r.update(kw)
+            hit = r
+    if hit:
+        json.dump(rep, open(TEAM_REPORTS, "w"), ensure_ascii=False)
+    return hit
+
+
+def team_lookup(c, job):
+    """Find the reported product in the register, so Ran gets name + barcode + stock and a one-tap add-to-order."""
+    rid = job["rid"]
+    r = next((x for x in team_reports() if str(x.get("id")) == str(rid)), None)
+    if not r:
+        return
+    pushed = False
+    try:
+        q, alt, src = r.get("barcode"), "", "ברקוד"
+        if not q and r.get("photo"):
+            try:
+                data = open(f"{TEAM_PHOTOS}/{rid}.jpg", "rb").read()
+                if ai_usage() < ai_limit():
+                    q, alt, desc = photo_identify(data)
+                    src = "תמונה"
+            except Exception as ex:
+                log(f"team lookup photo: {ex}")
+        if not q:
+            q, src = (r.get("text") or "").strip(), "טקסט"
+        items = items_search(c, q) if q else []
+        if not items and alt:
+            items = items_search(c, alt)
+        stock = {}
+        if items:
+            for srow in stock_now(c):
+                stock[srow["code"]] = srow["qty"]
+                stock[srow["barcode"]] = srow["qty"]
+        if items and (len(items) == 1 or src == "ברקוד"):
+            r = team_update(rid, product=items[0]["name"], pbarcode=items[0]["barcode"]) or r
+        threading.Thread(target=drive_push, args=(dict(r),), daemon=True).start()
+        pushed = True
+        if not items:
+            tg_send(f"🔎 דיווח צוות #{rid}: לא מצאתי בקופה „{q or '(תמונה)'}”.")
+            return
+        TEAM_CANDS[str(rid)] = {"items": items[:3], "stock": stock}
+        lines = [f"🔎 דיווח צוות #{rid} ({r.get('kind')}) — " + ("זה המוצר בקופה:" if len(items) == 1 or src == "ברקוד" else f"מצאתי {len(items)} אפשרויות:")]
+        for it in items[:3]:
+            q_ = stock.get(it["code"], stock.get(it["barcode"]))
+            lines.append(f"• {it['name']}\n   ברקוד {it['barcode']} | במלאי {q_:g}" if q_ is not None else f"• {it['name']}\n   ברקוד {it['barcode']} | במלאי 0")
+        kb = [[{"text": f"➕ להזמנה: {it['name'][:30]}", "callback_data": f"tord:{rid}:{i}"}] for i, it in enumerate(items[:3])]
+        tg_send("\n".join(lines), inline={"inline_keyboard": kb})
+        if job.get("chat") and (len(items) == 1 or src == "ברקוד"):
+            team_send(job["chat"], f"🔎 דיווח #{rid} זוהה בקופה: {items[0]['name']} (ברקוד {items[0]['barcode']})")
+    finally:
+        if not pushed:
+            threading.Thread(target=drive_push, args=(dict(r),), daemon=True).start()
+
+
+def team_order_callback(data):
+    _, rid, i = (data.split(":") + ["", "", ""])[:3]
+    cand = TEAM_CANDS.get(rid)
+    if not cand:
+        return "הבקשה כבר לא פעילה — חפש שוב"
+
+    def go():
+        try:
+            tok = google_token()
+            doc = odoc_get({"Authorization": f"Bearer {tok}"})
+            try:
+                th = json.load(open(THRESH_FILE))
+            except Exception:
+                th = []
+            key = f"t{rid}{int(time.time()) % 1000}"
+            ORDER_PEND[key] = {"cands": cand["items"], "qty": 1, "stock": cand["stock"], "th": th,
+                               "sups": odoc_sup_names(doc), "q": cand["items"][0]["name"]}
+            order_callback(f"osel:{key}:{int(i)}")
+        except Exception as ex:
+            log(traceback.format_exc())
+            tg_send(f"😕 לא הצלחתי לפתוח את רשימת ההזמנות ({str(ex)[:100]}).", keyboard=True)
+    threading.Thread(target=go, daemon=True).start()
+    return "פותח כרטיס הזמנה…"
+
+
 def bot_job(c, job):
     cmd = job.get("cmd")
     try:
@@ -2755,6 +2850,9 @@ def bot_job(c, job):
             return
         if cmd == "order":
             order_job(c, job)
+            return
+        if cmd == "team_lookup":
+            team_lookup(c, job)
             return
         if cmd == "search":
             text = msg_search(c, job.get("q", ""), with_cost=job.get("cost", True))
@@ -2832,9 +2930,9 @@ def bot_loop():
                         team_state({"pending": None})
                         tg_send("❌ הבקשה נדחתה.")
                 elif str(cq.get("from", {}).get("id")) == str(conf.get("chat_id")) and \
-                        re.match(r"^(osel|oq|osup|ocan):", str(cq.get("data", ""))):
+                        re.match(r"^(osel|oq|osup|ocan|tord):", str(cq.get("data", ""))):
                     try:
-                        toast = order_callback(cq["data"])
+                        toast = team_order_callback(cq["data"]) if cq["data"].startswith("tord:") else order_callback(cq["data"])
                     except Exception as ex:
                         log(traceback.format_exc())
                         toast = "שגיאה"
