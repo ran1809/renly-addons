@@ -849,6 +849,11 @@ REFRESH_AI_PROMPT = """אתה העוזר של רן, בעל חנות סלולר. 
 - "qty": רן מבקש לשנות את הכמות להזמנה — רק בפריטים מסוג order. qty = הכמות החדשה.
 - "move": להעביר את השורה לספק אחר — רק בפריטים מסוג order. supplier = שם הספק החדש (למשל בנדה, אולפון, GSM, סטריקס, סל סיטי, לירן כהן, ייבוא).
 - "edit": לשנות ערך בשורה — רק בפריטים מסוג order. החזר גם "field" (אחד מ: סוג, מוצר, במלאי, רצוי, להזמין, ברקוד) ו-"value" (הערך החדש).
+- "cost": רן נתן עלות (פריטים מסוג report) — "value" = העלות במספר, "field" = "lab" לתיקון מעבדה או "general" למוצר שנמכר על כללי.
+- "desired": רן מבקש לשנות את היתרה הרצויה / לא להתריע יותר (פריטים מסוג report) — qty = היתרה החדשה, או null ל"לא להתריע בכלל".
+- "order" מתאים גם לפריטים מסוג report ("תזמין", "להזמין 2").
+- "delete" מתאים גם לפריטים מסוג report ("תמחק את השורה").
+- פריטים מסוג exception (תשובות בגיליון החריגים): "cost" = רן נתן מה המוצר ועלותו ("value" = עלות, "field" = "general", "supplier" = שם המוצר); "expense" = הוצאה קבועה ("supplier" = שם ההוצאה, "value" = סכום חודשי); "close" = תשובה אחרת שרק סוגרת את החריג (טעות, טרייד-אין, טופל).
 - "ignore": זו לא הוראה אלא מידע/הערה לעצמו (למשל "נוסף מהבוט", "חסר אצל הספק", תאריך, שם ספק בלבד בלי בקשה).
 - "other": הוראה ברורה אחרת שאינה אחת מאלה.
 - "unclear": לא ברור מה הוא רוצה. reason = מה חסר.
@@ -925,6 +930,251 @@ def refresh_collect(H):
     return items, now_seen, seen is None
 
 
+
+def sheets_get(H, sid, rng):
+    r = requests.get(f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values/{requests.utils.quote(rng)}",
+                     headers=H, timeout=60)
+    r.raise_for_status()
+    return r.json().get("values", [])
+
+
+def sheets_put(H, sid, rng, values):
+    r = requests.put(f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values/{requests.utils.quote(rng)}",
+                     headers=H, params={"valueInputOption": "USER_ENTERED"}, json={"values": values}, timeout=60)
+    r.raise_for_status()
+
+
+def sheets_append(H, sid, rng, values):
+    r = requests.post(f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values/{requests.utils.quote(rng)}:append",
+                      headers=H, params={"valueInputOption": "USER_ENTERED", "insertDataOption": "INSERT_ROWS"},
+                      json={"values": values}, timeout=60)
+    r.raise_for_status()
+
+
+def sheets_tabs(H, sid):
+    r = requests.get(f"https://sheets.googleapis.com/v4/spreadsheets/{sid}", headers=H,
+                     params={"fields": "sheets.properties.title"}, timeout=60)
+    r.raise_for_status()
+    return [x["properties"]["title"] for x in r.json().get("sheets", [])]
+
+
+def drive_find(H, q, order="modifiedTime desc", n=5):
+    r = requests.get("https://www.googleapis.com/drive/v3/files", headers=H,
+                     params={"q": q + " and trashed=false", "orderBy": order, "pageSize": n,
+                             "fields": "files(id,name,mimeType)", "supportsAllDrives": "true",
+                             "includeItemsFromAllDrives": "true"}, timeout=60)
+    r.raise_for_status()
+    return r.json().get("files", [])
+
+
+REPORTS_ROOT = "1j2QOih79o6oFVDFnMRIHRGU_kAdEjVxU"
+WEEKLY_DIR = "1fqTYas7ID-3g-T5Xo8bR_acF6AHuUpPC"
+MONTHLY_DIR = "121t3pSOGGbVxnZCQbjX8f4OAp2jpjPgN"
+LAB_SHEET = "1lnGWb5TCu5z8UNLYaGp5Fxb8dWQwgGztUlDBKd0fmf8"
+PROFIT_SHEET = "1IoqMXfzljwQzkb8wy4eZl1IWytwP5u1m0hcLg49miLk"
+THRESH_SHEET = "18wKS6X5iTyDzdeswrxFazEvKhqyqpT1Jz-P1oJUt6J0"
+GDOC = "application/vnd.google-apps.document"
+
+
+def refresh_report_docs(H):
+    """Today's and yesterday's daily report, the latest weekly and monthly summary."""
+    out = []
+    try:
+        for ym in sorted({now().strftime("%Y-%m"), (now() - dt.timedelta(days=1)).strftime("%Y-%m")}):
+            for f in drive_find(H, f"'{REPORTS_ROOT}' in parents and mimeType='application/vnd.google-apps.folder' "
+                                   f"and name contains '{ym}'", n=2):
+                for d in drive_find(H, f"'{f['id']}' in parents and mimeType='{GDOC}'", n=10):
+                    for day in (now(), now() - dt.timedelta(days=1)):
+                        if d["name"].startswith(day.strftime("%Y-%m-%d")) and d["id"] not in [x[0] for x in out]:
+                            out.append((d["id"], d["name"]))
+        for folder in (WEEKLY_DIR, MONTHLY_DIR):
+            for d in drive_find(H, f"'{folder}' in parents and mimeType='{GDOC}'", order="createdTime desc", n=1):
+                out.append((d["id"], d["name"]))
+    except Exception as ex:
+        log(f"refresh: report search failed: {ex}")
+    return out
+
+
+def refresh_collect_reports(H, items):
+    for doc_id, name in refresh_report_docs(H):
+        try:
+            d = gdoc_get(H, doc_id)
+        except Exception as ex:
+            log(f"refresh: cannot read {name[:30]}: {ex}")
+            continue
+        for h, t in odoc_tables(d):
+            rows = t["table"]["tableRows"]
+            hdr = [_cell_txt(x) for x in rows[0]["tableCells"]]
+            if not hdr or "הערה" not in hdr[-1]:
+                continue
+            head = _ptext(h).strip() if h else ""
+            for ri, r in enumerate(rows[1:], 1):
+                c = r["tableCells"]
+                note = _cell_txt(c[-1])
+                if not _note_pending(note):
+                    continue
+                vals = [_cell_txt(x) for x in c[:-1]]
+                items.append({"src": "report", "doc": doc_id, "dname": name, "head": head, "ri": ri,
+                              "tstart": t["startIndex"],
+                              "first": next((v for v in vals if v and not re.fullmatch(r"[\\#\d.\s]+", v)), ""),
+                              "row": f"[{name} / {head}] " + " | ".join(f"{hdr[k]}: {v}" for k, v in enumerate(vals) if v),
+                              "note": note})
+
+
+def refresh_collect_exceptions(H, items):
+    try:
+        rows = sheets_get(H, PROFIT_SHEET, "'חריגים לבירור'!A1:G400")
+    except Exception as ex:
+        log(f"refresh: exceptions read failed: {ex}")
+        return
+    for i, r in enumerate(rows[1:], 2):
+        r = r + [""] * (7 - len(r))
+        if r[5].strip() == "פתוח" and r[4].strip():
+            items.append({"src": "exception", "rowno": i, "row": f"{r[0]} חשבונית {r[1]}: {r[2]} ({r[3]} ₪)", "note": r[4].strip()})
+
+
+def _today():
+    return now().strftime("%d.%m.%Y")
+
+
+def refresh_do_cost(H, it, a):
+    name = (it.get("first") or "").strip()
+    val = a.get("value")
+    try:
+        val = float(str(val).replace("₪", "").replace(",", "").strip())
+    except Exception:
+        raise RuntimeError("לא הבנתי את העלות")
+    v = f"{val:g}"
+    if (a.get("field") or "") == "lab":
+        rows = sheets_get(H, LAB_SHEET, "'מחירון'!A1:A500")
+        k = next((i for i, r in enumerate(rows[1:], 2) if r and r[0].strip() == name), None)
+        if k:
+            sheets_put(H, LAB_SHEET, f"'מחירון'!B{k}:C{k}", [[v, _today()]])
+        else:
+            sheets_append(H, LAB_SHEET, "'מחירון'!A:D", [[name, v, _today(), "רן, מהלחיצה בדוח"]])
+        for tab in sheets_tabs(H, LAB_SHEET):
+            if not tab.startswith("תיקונים"):
+                continue
+            rr = sheets_get(H, LAB_SHEET, f"'{tab}'!B1:D300")
+            for i, r in enumerate(rr[1:], 2):
+                r = r + [""] * (3 - len(r))
+                if r[0].strip() == name and not r[2].strip():
+                    sheets_put(H, LAB_SHEET, f"'{tab}'!D{i}", [[v]])
+        return f"עלות {v} ₪ נרשמה במחירון המעבדה"
+    nm = (a.get("supplier") or name).strip() if it["src"] == "exception" else name
+    rows = sheets_get(H, PROFIT_SHEET, "'מוצרים כלליים'!A1:B500")
+    k = next((i for i, r in enumerate(rows[1:], 2) if r and (r[0].strip() == nm or (len(r) > 1 and r[1].strip() == nm))), None)
+    if k:
+        sheets_put(H, PROFIT_SHEET, f"'מוצרים כלליים'!C{k}:D{k}", [[v, _today()]])
+    else:
+        sheets_append(H, PROFIT_SHEET, "'מוצרים כלליים'!A:E", [[nm, nm, v, _today(), "רן, מהלחיצה"]])
+    return f"עלות {v} ₪ נרשמה ב'מוצרים כלליים'"
+
+
+def refresh_do_desired(H, it, a):
+    name = (it.get("first") or "").strip()
+    rows = sheets_get(H, THRESH_SHEET, "'יתרות רצויות'!A1:C1500")
+    k = next((i for i, r in enumerate(rows[1:], 2) if len(r) > 2 and r[2].strip() == name), None)
+    if not k:
+        k = next((i for i, r in enumerate(rows[1:], 2) if len(r) > 2 and name and (name in r[2] or r[2] in name) and len(r[2]) > 4), None)
+    if not k:
+        raise RuntimeError(f"לא מצאתי את '{name[:40]}' בגיליון היתרות")
+    q = a.get("qty")
+    sheets_put(H, THRESH_SHEET, f"'יתרות רצויות'!F{k}:G{k}",
+               [["" if q in (None, "") else str(int(q)), "לא להתריע (רן)" if q in (None, "") else f"להתריע מתחת ל-{int(q)} (רן)"]])
+    return "היתרה הרצויה עודכנה"
+
+
+def refresh_reports_apply(H, items, acts, cnt):
+    """Run report + exception actions, then mark/delete in each report doc."""
+    per_doc = collections.defaultdict(list)
+    for i, it in enumerate(items):
+        if it["src"] not in ("report", "exception"):
+            continue
+        a = acts.get(i, {})
+        act = a.get("action")
+        mark = None
+        try:
+            if it["src"] == "exception":
+                if act == "cost":
+                    refresh_do_cost(H, it, a)
+                elif act == "expense":
+                    sheets_append(H, PROFIT_SHEET, "'הוצאות קבועות'!A:D",
+                                  [[a.get("supplier") or it["note"][:40], str(a.get("value") or ""), "כן", f"מתשובת רן בחריגים {_today()}"]])
+                if act in ("cost", "expense", "close"):
+                    sheets_put(H, PROFIT_SHEET, f"'חריגים לבירור'!F{it['rowno']}", [[f"סגור {now():%d.%m}"]])
+                    cnt["exception"] += 1
+                elif act == "unclear":
+                    sheets_put(H, PROFIT_SHEET, f"'חריגים לבירור'!G{it['rowno']}", [[f"לא הבנתי: {a.get('reason') or ''}"]])
+                    cnt["unclear"] += 1
+                else:
+                    cnt["later"] += 1
+                continue
+            if act == "cost":
+                refresh_do_cost(H, it, a)
+                mark, _ = " ✔️", cnt.update(["cost"])
+            elif act == "desired":
+                refresh_do_desired(H, it, a)
+                mark, _ = " ✔️", cnt.update(["desired"])
+            elif act == "order":
+                doc = odoc_get(H)
+                sups = odoc_sup_names(doc)
+                name = it.get("first") or it["row"]
+                if odoc_find(doc, "", name):
+                    mark = " ✔️ כבר ברשימת ההזמנה"
+                else:
+                    trows = sheets_get(H, THRESH_SHEET, "'יתרות רצויות'!A1:F1500")
+                    t = next((r for r in trows[1:] if len(r) > 2 and r[2].strip() == name), None)
+                    ti = _sup_guess(a.get("supplier") or (t[3] if t and len(t) > 3 else ""), sups)
+                    if ti is None:
+                        ti = next((k for k, n in enumerate(sups) if "לא משויך" in n), len(sups) - 1)
+                    order_write({"ti": ti, "kind": _kind_of(name), "name": name, "stock": "—",
+                                 "want": (t[5] if t and len(t) > 5 and t[5] else "—"),
+                                 "qty": int(a.get("qty") or 1), "barcode": (t[1] if t and len(t) > 1 else "")})
+                    mark = f" ✔️ נוסף להזמנה ({sups[ti]})"
+                cnt["order"] += 1
+            elif act == "delete":
+                per_doc[it["doc"]].append(("del", it))
+                cnt["delete"] += 1
+                continue
+            elif act == "ignore":
+                mark = " ✔️"
+            elif act == "unclear":
+                mark = f" ❓ לא הבנתי — {str(a.get('reason') or '')[:80]}"
+                cnt["unclear"] += 1
+            else:
+                cnt["later"] += 1
+        except Exception as ex:
+            log(f"refresh report action failed: {ex}")
+            mark = f" ❓ לא הצלחתי — {str(ex)[:60]}"
+            cnt["unclear"] += 1
+        if mark and it["src"] == "report":
+            per_doc[it["doc"]].append(("mark", it, mark))
+    for doc_id, ops in per_doc.items():
+        try:
+            d = gdoc_get(H, doc_id)
+            tabs = {t["startIndex"]: t for _, t in odoc_tables(d)}
+            marks, dels = [], []
+            for op in ops:
+                it = op[1]
+                t = tabs.get(it["tstart"])
+                if not t or it["ri"] >= len(t["table"]["tableRows"]):
+                    continue
+                c = t["table"]["tableRows"][it["ri"]]["tableCells"]
+                if _cell_txt(c[-1]) != it["note"]:
+                    continue        # the doc changed meanwhile
+                if op[0] == "mark":
+                    marks.append((_cell_end(c[-1]), op[2]))
+                else:
+                    dels.append((it["tstart"], it["ri"]))
+            reqs = [{"insertText": {"location": {"index": i}, "text": tx}} for i, tx in sorted(marks, reverse=True)]
+            reqs += [{"deleteTableRow": {"tableCellLocation": {"tableStartLocation": {"index": st}, "rowIndex": ri, "columnIndex": 0}}}
+                     for st, ri in sorted(dels, reverse=True)]
+            gdoc_batch(H, doc_id, reqs, d["revisionId"])
+        except Exception as ex:
+            log(f"refresh report doc update failed: {ex}")
+
+
 def refresh_local(job):
     """Carry out Ran's new notes in the order list and the team doc, then go green."""
     if not _refresh_lock.acquire(blocking=False):
@@ -938,11 +1188,13 @@ def refresh_local(job):
             return
         H = {"Authorization": f"Bearer {tok}"}
         items, now_seen, first = refresh_collect(H)
+        refresh_collect_reports(H, items)
+        refresh_collect_exceptions(H, items)
         if not items:
             json.dump(now_seen, open(REFRESH_SEEN, "w"), ensure_ascii=False)
             refresh_status("done", "לא היו הערות חדשות" + (" (ברשימת ההזמנה — מהלחיצה הבאה)" if first else ""))
             return
-        listing = "\n".join(json.dumps({"i": i, "type": it["src"], "row": it["row"][:200], "note": it["note"][:200]},
+        listing = "\n".join(json.dumps({"i": i, "type": it["src"], "row": it["row"][:300], "note": it["note"][:200]},
                                        ensure_ascii=False) for i, it in enumerate(items))
         raw = ha_ai_text(REFRESH_AI_PROMPT + listing)
         ai_usage(1)
@@ -1106,6 +1358,7 @@ def refresh_local(job):
                     fx = odoc_fix_numbers(doc)
                     if fx:
                         _batch(H, [q for _, rq in sorted(fx, key=lambda x: -x[0]) for q in rq], doc["revisionId"])
+        refresh_reports_apply(H, items, acts, cnt)
         _, seen2, _ = refresh_collect(H)
         json.dump(seen2, open(REFRESH_SEEN, "w"), ensure_ascii=False)
         parts = []
@@ -1119,6 +1372,12 @@ def refresh_local(job):
             parts.append(f"הועברו לספק אחר {cnt['move']}")
         if cnt["edit"]:
             parts.append(f"תוקנו {cnt['edit']}")
+        if cnt["cost"]:
+            parts.append(f"נרשמו עלויות {cnt['cost']}")
+        if cnt["desired"]:
+            parts.append(f"עודכנו יתרות רצויות {cnt['desired']}")
+        if cnt["exception"]:
+            parts.append(f"נסגרו חריגים {cnt['exception']}")
         if cnt["unclear"]:
             parts.append(f"❓ לא הבנתי {cnt['unclear']}")
         if cnt["later"]:
@@ -2404,7 +2663,9 @@ def google_token():
     c = _gcred.get("c")
     if c is None or _gcred.get("raw") != raw:
         c = service_account.Credentials.from_service_account_info(
-            json.loads(raw), scopes=["https://www.googleapis.com/auth/documents"])
+            json.loads(raw), scopes=["https://www.googleapis.com/auth/documents",
+                                      "https://www.googleapis.com/auth/spreadsheets",
+                                      "https://www.googleapis.com/auth/drive.readonly"])
         _gcred.update(c=c, raw=raw)
     if not c.valid:
         c.refresh(Request())
