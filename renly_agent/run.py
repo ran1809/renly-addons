@@ -3927,31 +3927,36 @@ SKIP_ITEM_RE = re.compile(r"^(כללי|פריט הנחה|הנחה|הנחות|ק�
 
 
 def catalog_scrape(c):
-    """All items in the register's item list (code, barcode, name, price, cost)."""
+    """All items in the register's item list (code, barcode, name, price), page by page."""
     run_steps(c, [{"home": 1}, {"menu": "פריטים"}, {"tab": "רשימת פריטים"}, {"wait": 4}])
-    out, seen_first = {}, None
-    for page in range(400):
-        rows = c.page.evaluate("""() => [...document.querySelectorAll('tbody tr.ant-table-row')]
-            .map(tr => [...tr.querySelectorAll('td')].map(td => td.innerText.trim()))""")
-        if not rows:
-            break
-        if rows[0] == seen_first and page:
-            time.sleep(1.5)
-            rows = c.page.evaluate("""() => [...document.querySelectorAll('tbody tr.ant-table-row')]
-                .map(tr => [...tr.querySelectorAll('td')].map(td => td.innerText.trim()))""")
-            if rows[0] == seen_first:
-                break
-        seen_first = rows[0]
-        for t in rows:
+    js_rows = """() => [...document.querySelectorAll('tbody tr.ant-table-row')]
+        .map(tr => [...tr.querySelectorAll('td')].map(td => td.innerText.trim()))"""
+    js_tot = "() => (document.querySelector('.ant-pagination-total-text')||{}).innerText || ''"
+    out = {}
+    tot_txt = c.page.evaluate(js_tot)
+    m = re.search(r"מתוך\s*(\d+)", tot_txt or "")
+    total = int(m.group(1)) if m else 0
+    for page in range(500):
+        for t in c.page.evaluate(js_rows):
             if len(t) >= 3 and t[0]:
                 out[t[0]] = {"code": t[0], "barcode": t[1], "name": t[2],
                              "price": re.sub(r"[^\d.]", "", t[3]) if len(t) > 3 else ""}
+        if total and len(out) >= total:
+            break
         nxt = c.page.locator("li.ant-pagination-next")
         if nxt.count() == 0 or nxt.first.get_attribute("aria-disabled") == "true":
             break
-        nxt.first.click()
-        time.sleep(1.2)
-    log(f"catalog: {len(out)} items")
+        before = c.page.evaluate(js_tot)
+        nxt.first.locator("a").click()
+        for _ in range(25):
+            time.sleep(0.3)
+            if c.page.evaluate(js_tot) != before:
+                break
+        else:
+            log(f"catalog: page did not change after page {page + 1}")
+            break
+        time.sleep(0.4)
+    log(f"catalog: {len(out)} of {total} items")
     return list(out.values())
 
 
