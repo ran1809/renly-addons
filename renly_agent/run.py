@@ -1238,7 +1238,20 @@ def order_style_heads(H):
 GLASS_HEAD = "🛡️ מדבקות רגילות מאולפון — מצטברות עד 8 ואז מזמינים חבילה"
 
 
+_glass_lock = threading.Lock()
+
+
 def split_glass(H):
+    if not _glass_lock.acquire(blocking=False):
+        log("split glass: already running")
+        return
+    try:
+        _split_glass(H)
+    finally:
+        _glass_lock.release()
+
+
+def _split_glass(H):
     """Regular glass protectors (counted to 8) move from the Allphone table to their own table under its own heading."""
     with _order_lock:
         doc = odoc_get(H)
@@ -1270,33 +1283,51 @@ def split_glass(H):
             _batch(H, reqs, doc["revisionId"])
             doc = odoc_get(H)
             tabs = odoc_tables(doc)
-    moving = []
-    t0 = tabs[0][1]
-    for r in t0["table"]["tableRows"][1:]:
-        c = r["tableCells"]
-        if len(c) < 10:
-            continue
-        if _cell_txt(c[1]) == "מדבקה" and _cell_txt(c[2]).startswith("זכוכית רגילה"):
-            moving.append([_cell_txt(x) for x in c[:10]])
+    def is_glass(c):
+        return len(c) >= 10 and _cell_txt(c[1]) == "מדבקה" and _cell_txt(c[2]).startswith("זכוכית רגילה")
+    # 1) heading text + duplicates inside the glass table
+    with _order_lock:
+        doc = odoc_get(H)
+        tabs = odoc_tables(doc)
+        gi = next(i for i, (h, _) in enumerate(tabs) if h and GLASS_HEAD in _ptext(h))
+        h, gt = tabs[gi]
+        reqs, seen, dup = [], set(), []
+        for ri, r in enumerate(gt["table"]["tableRows"][1:], 1):
+            nm = _cell_txt(r["tableCells"][2])
+            if nm in seen:
+                dup.append(ri)
+            seen.add(nm)
+        reqs += [{"deleteTableRow": {"tableCellLocation": {"tableStartLocation": {"index": gt["startIndex"]},
+                  "rowIndex": ri, "columnIndex": 0}}} for ri in sorted(dup, reverse=True)]
+        if not re.search(r"\(\d+\)\s*$", _ptext(h).strip()):
+            reqs.append({"deleteContentRange": {"range": {"startIndex": h["startIndex"], "endIndex": h["endIndex"] - 1}}})
+            reqs.append({"insertText": {"location": {"index": h["startIndex"]}, "text": GLASS_HEAD + " (0)"}})
+        if reqs:
+            _batch(H, reqs, doc["revisionId"])
+        doc = odoc_get(H)
+        tabs = odoc_tables(doc)
+        in_glass = {_cell_txt(r["tableCells"][2]) for r in tabs[gi][1]["table"]["tableRows"][1:]}
+        moving = [[_cell_txt(x) for x in r["tableCells"][:10]] for r in tabs[0][1]["table"]["tableRows"][1:]
+                  if is_glass(r["tableCells"]) and _cell_txt(r["tableCells"][2]) not in in_glass]
+    # 2) copy the missing ones
     for v in moving:
         v[0] = ""
         order_write({"ti": gi, "vals": v})
+    # 3) delete every glass row from the Allphone table, renumber
     with _order_lock:
         doc = odoc_get(H)
         tabs = odoc_tables(doc)
         t0 = tabs[0][1]
-        dels = [ri for ri, r in enumerate(t0["table"]["tableRows"][1:], 1)
-                if len(r["tableCells"]) >= 10 and _cell_txt(r["tableCells"][1]) == "מדבקה"
-                and _cell_txt(r["tableCells"][2]).startswith("זכוכית רגילה")]
+        dels = [ri for ri, r in enumerate(t0["table"]["tableRows"][1:], 1) if is_glass(r["tableCells"])]
         if dels:
             _batch(H, [{"deleteTableRow": {"tableCellLocation": {"tableStartLocation": {"index": t0["startIndex"]},
                         "rowIndex": ri, "columnIndex": 0}}} for ri in sorted(dels, reverse=True)], doc["revisionId"])
-            doc = odoc_get(H)
-            fx = odoc_fix_numbers(doc)
-            if fx:
-                _batch(H, [q for _, rq in sorted(fx, key=lambda x: -x[0]) for q in rq], doc["revisionId"])
+        doc = odoc_get(H)
+        fx = odoc_fix_numbers(doc)
+        if fx:
+            _batch(H, [q for _, rq in sorted(fx, key=lambda x: -x[0]) for q in rq], doc["revisionId"])
     order_style_heads(H)
-    log(f"split glass: moved {len(moving)}")
+    log(f"split glass: copied {len(moving)}, removed from Allphone")
 
 
 def refresh_local(job):
