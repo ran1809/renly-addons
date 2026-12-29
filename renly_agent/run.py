@@ -949,7 +949,7 @@ def sheets_put(H, sid, rng, values):
 
 def sheets_append(H, sid, rng, values):
     r = requests.post(f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values/{requests.utils.quote(rng)}:append",
-                      headers=H, params={"valueInputOption": "USER_ENTERED", "insertDataOption": "INSERT_ROWS"},
+                      headers=H, params={"valueInputOption": "USER_ENTERED", "insertDataOption": "OVERWRITE"},
                       json={"values": values}, timeout=60)
     r.raise_for_status()
 
@@ -1757,7 +1757,7 @@ def allphone_glass_build(job=None):
     if new:
         requests.post(f"https://sheets.googleapis.com/v4/spreadsheets/{THRESH_SHEET}/values/"
                       f"'{GLASS_TAB}'!A:K:append", params={"valueInputOption": "USER_ENTERED",
-                      "insertDataOption": "INSERT_ROWS"}, headers=H,
+                      "insertDataOption": "OVERWRITE"}, headers=H,
                       json={"values": [_glass_row(g) for g in new]}, timeout=120).raise_for_status()
     json.dump(sorted({g["id"] for g in items} | have_ids), open(GLASS_KNOWN, "w"))
     log(f"allphone glass build: {len(items)} on site, {len(new)} added")
@@ -1783,7 +1783,7 @@ def allphone_glass_weekly(job=None):
     if new:
         requests.post(f"https://sheets.googleapis.com/v4/spreadsheets/{THRESH_SHEET}/values/"
                       f"'{GLASS_TAB}'!A:K:append", params={"valueInputOption": "USER_ENTERED",
-                      "insertDataOption": "INSERT_ROWS"}, headers=H,
+                      "insertDataOption": "OVERWRITE"}, headers=H,
                       json={"values": [_glass_row(g, "🆕 חדש באולפון — מה היתרה הרצויה?") for g in new]},
                       timeout=120).raise_for_status()
         lines = "\n".join(f"• {g['type']} — {g['model'] or g['name']} ({'יש' if g['stock'] else 'אזל'})" for g in new[:40])
