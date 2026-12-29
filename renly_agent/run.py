@@ -1216,7 +1216,9 @@ def refresh_local(job):
                     doc = odoc_get(H)
                     sups = odoc_sup_names(doc)
                     bc = str(rep.get("pbarcode") or rep.get("barcode") or "")
-                    name = rep.get("product") or it["row"].replace("בקופה:", "").split(" — ברקוד")[0].strip() or it["row"]
+                    name = rep.get("product") or it["row"].replace("בקופה:", "").split(" — ברקוד")[0].strip()
+                    if not name or name.startswith("(תמונה"):
+                        name = f"מוצר מדיווח צוות #{it['id']} (ראה תמונה במסמך הצוות)"
                     try:
                         th = json.load(open(THRESH_FILE))
                     except Exception:
@@ -1225,8 +1227,9 @@ def refresh_local(job):
                     ti = _sup_guess(a.get("supplier") or (t or {}).get("s"), sups)
                     if ti is None:
                         ti = next((k for k, n in enumerate(sups) if "לא משויך" in n), len(sups) - 1)
-                    if odoc_find(doc, bc, name):
-                        a["done_note"] = " ✔️ כבר ברשימת ההזמנה"
+                    dup = odoc_find(doc, bc, name)
+                    if dup and (not a.get("supplier") or dup.get("ti") == ti):
+                        a["done_note"] = f" ✔️ כבר ברשימת ההזמנה (#{dup.get('n')})"
                         cnt["order"] -= 1
                     else:
                         want = t.get("t") if t else None
@@ -3248,14 +3251,14 @@ def odoc_sup_names(doc):
 
 
 def odoc_find(doc, barcode, name):
-    for h, t in odoc_tables(doc):
+    for ti, (h, t) in enumerate(odoc_tables(doc)):
         for r in t["table"]["tableRows"][1:]:
             cells = r["tableCells"]
             if len(cells) < 7:
                 continue
             bc, nm = _cell_txt(cells[6]), _cell_txt(cells[2])
             if (barcode and bc == barcode) or (not barcode and name and nm and nm == name):
-                return {"n": _cell_txt(cells[0]), "qty": _cell_txt(cells[5]), "name": nm}
+                return {"n": _cell_txt(cells[0]), "qty": _cell_txt(cells[5]), "name": nm, "ti": ti}
     return None
 
 
