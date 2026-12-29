@@ -649,6 +649,89 @@ def do_job(job):
 
 
 # ---------------------------------------------------------------- loops
+# ---------------------------------------------------------------- "🔄 עדכן עכשיו" button
+REFRESH_FILE = "/data/refresh.json"
+REFRESH_GAP = 240   # seconds: a second click inside this window does not start another run
+REFRESH_PAGE = """<!doctype html><html lang="he" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>רנלי — עדכון</title>
+<style>body{font-family:Arial,sans-serif;background:#f4f6fb;margin:0;display:flex;min-height:100vh;align-items:center;justify-content:center}
+.c{background:#fff;border-radius:16px;padding:32px 28px;box-shadow:0 4px 20px #0001;text-align:center;max-width:360px}
+h1{font-size:26px;margin:0 0 12px}p{font-size:17px;color:#444;margin:6px 0}</style></head>
+<body><div class="c"><h1 id="t">⏳ שולח…</h1><p id="m"></p></div><script>
+fetch("/api/webhook/__HOOK__",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({src:location.hash.slice(1)})})
+.then(function(r){if(!r.ok)throw 0;document.getElementById("t").textContent="✅ התחלתי לעדכן";
+document.getElementById("m").innerHTML="תוך 3–5 דקות כל ההערות שלך יבוצעו בכל הדפים.<br>אפשר לסגור את הדף.";})
+.catch(function(){document.getElementById("t").textContent="❌ לא הצלחתי";
+document.getElementById("m").textContent="הבית החכם לא ענה. נסה שוב בעוד דקה.";});
+</script></body></html>"""
+
+
+def refresh_state():
+    try:
+        return json.load(open(REFRESH_FILE))
+    except Exception:
+        return {}
+
+
+def refresh_setup(job):
+    """Store the webhook id and write the public click page (ids never live in the public repo)."""
+    hook = (job.get("hook") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{20,80}", hook):
+        log("refresh setup: bad hook id")
+        return
+    st = refresh_state()
+    st["hook"] = hook
+    json.dump(st, open(REFRESH_FILE, "w"))
+    os.makedirs(WWW_DIR, exist_ok=True)
+    page = f"refresh-{hook[:16]}.html"
+    open(f"{WWW_DIR}/{page}", "w", encoding="utf-8").write(REFRESH_PAGE.replace("__HOOK__", hook))
+    try:
+        base = open(PUBLIC_URL_FILE).read().strip().rstrip("/")
+    except Exception:
+        base = ""
+    url = f"{base}/local/rt/{page}" if base else ""
+    log(f"refresh setup: page written, public url {'set' if base else 'MISSING'}")
+    publish("refresh", st.get("last_result", "ready"), {"url": url, "last_fired": st.get("last_fired", "")})
+
+
+def refresh_fire(job):
+    """Start the cloud routine that carries out Ran's notes in every doc."""
+    opts = options()
+    rurl = (opts.get("routine_url") or "").strip()
+    rtok = (opts.get("routine_token") or "").strip()
+    st = refresh_state()
+    t = time.time()
+    if t - st.get("last_ts", 0) < REFRESH_GAP:
+        log("refresh: clicked again within the window, not starting another run")
+        return
+    if not rurl or not rtok:
+        res = "missing routine_url / routine_token"
+    else:
+        try:
+            r = requests.post(rurl, timeout=30, headers={
+                "Authorization": f"Bearer {rtok}",
+                "anthropic-version": "2023-06-01",
+                "anthropic-beta": "experimental-cc-routine-2026-04-01",
+                "Content-Type": "application/json"},
+                json={"text": f"רענון לפי לחיצה של רן ({str(job.get('src') or 'מסמך')[:40]})"})
+            res = f"fired {r.status_code}"
+            if r.ok:
+                st["last_ts"] = t
+        except Exception as e:
+            res = f"error {type(e).__name__}"
+    st["last_result"] = res
+    st["last_fired"] = now().strftime("%d.%m %H:%M")
+    json.dump(st, open(REFRESH_FILE, "w"))
+    log(f"refresh: {res}")
+    hook = st.get("hook", "")
+    try:
+        base = open(PUBLIC_URL_FILE).read().strip().rstrip("/")
+    except Exception:
+        base = ""
+    url = f"{base}/local/rt/refresh-{hook[:16]}.html" if base and hook else ""
+    publish("refresh", res, {"url": url, "last_fired": st["last_fired"]})
+
+
 def stdin_loop():
     for line in sys.stdin:
         line = line.strip()
@@ -660,6 +743,12 @@ def stdin_loop():
                 job = {"job": job}
         except json.JSONDecodeError:
             job = {"job": line}
+        if job.get("job") == "refresh":      # fast path: never waits behind a CashOnTab job
+            threading.Thread(target=refresh_fire, args=(job,), daemon=True).start()
+            continue
+        if job.get("job") == "setup_refresh":
+            threading.Thread(target=refresh_setup, args=(job,), daemon=True).start()
+            continue
         jobs.put(job)
 
 
