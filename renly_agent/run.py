@@ -4031,6 +4031,10 @@ def catalog_review(c, job):
         stock[str(x.get("barcode"))] = x.get("qty")
     th = sheets_get(H, THRESH_SHEET, "'יתרות רצויות'!A1:B3000")
     decided = {v.strip() for r in th[1:] for v in r[:2] if v and v.strip()}
+    try:   # devices and other items that have a rule in the "כללי מלאי" tab are decided too
+        decided |= {r[1].strip() for r in sheets_get(H, PROFIT_SHEET, "'כללי מלאי'!A1:B500")[1:] if len(r) > 1 and r[1].strip()}
+    except Exception as ex:
+        log(f"catalog: rules tab read failed: {ex}")
     rows = []
     for it in cat:
         if it["code"] in decided or (it["barcode"] and it["barcode"] in decided) or SKIP_ITEM_RE.match(it["name"]):
@@ -4066,6 +4070,10 @@ def catalog_new(c, job):
         return
     th = sheets_get(H, THRESH_SHEET, "'יתרות רצויות'!A1:B3000")
     decided = {v.strip() for r in th[1:] for v in r[:2] if v and v.strip()}
+    try:   # devices and other items that have a rule in the "כללי מלאי" tab are decided too
+        decided |= {r[1].strip() for r in sheets_get(H, PROFIT_SHEET, "'כללי מלאי'!A1:B500")[1:] if len(r) > 1 and r[1].strip()}
+    except Exception as ex:
+        log(f"catalog: rules tab read failed: {ex}")
     new = [it for it in cat if it["code"] not in known and it["code"] not in decided
            and not SKIP_ITEM_RE.match(it["name"])]
     if new:
