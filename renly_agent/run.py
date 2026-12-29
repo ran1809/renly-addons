@@ -3865,6 +3865,50 @@ def order_stock_update(c, job):
             _batch(H, [q for _, rq in sorted(edits, key=lambda x: -x[0]) for q in rq], doc["revisionId"])
 
 
+
+def order_audit(c, job):
+    """Every item with a desired stock that is below it in the register but missing from the order list."""
+    stock = {}
+    for x in stock_now(c):
+        stock[str(x.get("code"))] = x.get("qty")
+        stock[str(x.get("barcode"))] = x.get("qty")
+    H = {"Authorization": f"Bearer {google_token()}"}
+    rows = sheets_get(H, THRESH_SHEET, "'יתרות רצויות'!A1:G1500")
+    doc = odoc_get(H)
+    in_list = set()
+    names = []
+    for h, t in odoc_tables(doc):
+        for r in t["table"]["tableRows"][1:]:
+            cc = r["tableCells"]
+            if len(cc) >= 7:
+                in_list.add(_cell_txt(cc[6]))
+                names.append(_cell_txt(cc[2]))
+    missing = []
+    for r in rows[1:]:
+        r = r + [""] * (7 - len(r))
+        code, bc, name, sup, _, des = r[0].strip(), r[1].strip(), r[2].strip(), r[3].strip(), r[4], r[5].strip()
+        if des == "":
+            continue
+        try:
+            d = float(des)
+        except ValueError:
+            continue
+        q = stock.get(code, stock.get(bc))
+        qn = q if q is not None else 0
+        limit = max(d, 1)
+        if qn >= limit:
+            continue
+        if bc in in_list or code in in_list:
+            continue
+        qt = norm_name(name)
+        if any(fuzzy_score(qt, n) >= 0.85 for n in names):
+            continue
+        missing.append({"code": code, "barcode": bc, "name": name, "sup": sup, "stock": qn, "desired": d,
+                        "need": int(limit - qn)})
+    publish("order_audit", len(missing), {"missing": missing})
+    log(f"order audit: {len(missing)} missing")
+
+
 def bot_job(c, job):
     cmd = job.get("cmd")
     try:
@@ -3873,6 +3917,9 @@ def bot_job(c, job):
             return
         if cmd == "order":
             order_job(c, job)
+            return
+        if cmd == "order_audit":
+            order_audit(c, job)
             return
         if cmd == "order_stock":
             order_stock_update(c, job)
