@@ -1345,6 +1345,7 @@ def refresh_local(job):
         cnt0 = collections.Counter()
         try:
             review_apply(H, cnt0)
+            _safe(thresh_k_apply, H)
         except Exception as ex:
             log(f"review apply failed: {ex}")
         items, now_seen, first = refresh_collect(H)
@@ -1801,6 +1802,54 @@ def _safe(fn, *a):
         log(traceback.format_exc())
 
 
+
+def thresh_k_apply(H):
+    """Column K ("יתרה רצויה חדשה (רן)") in the desired-stock tab overrides F/G when it changed."""
+    rows = sheets_get(H, THRESH_SHEET, "'יתרות רצויות'!A1:K1500")
+    upd = []
+    for i, r in enumerate(rows[1:], 2):
+        r = r + [""] * (11 - len(r))
+        v = r[10].strip()
+        if not v:
+            continue
+        if re.fullmatch(r"\d+(\.\d+)?", v):
+            d = int(float(v))
+            f, g = str(d), ("להתריע כשנגמר (0)" if d <= 1 else f"להתריע מתחת ל-{d}")
+        elif re.search(r"לא\s*להתריע|לא$", v):
+            f, g = "", "לא להתריע"
+        else:
+            continue
+        if r[5].strip() != f or r[6].strip() != g:
+            upd.append({"range": f"'יתרות רצויות'!F{i}:G{i}", "values": [[f, g]]})
+    if upd:
+        requests.post(f"https://sheets.googleapis.com/v4/spreadsheets/{THRESH_SHEET}/values:batchUpdate",
+                      headers=H, json={"valueInputOption": "RAW", "data": upd}, timeout=60).raise_for_status()
+        log(f"thresh K: {len(upd)} desired values updated")
+
+
+def pending_new_reminder():
+    """Daily: remind Ran about new items (🆕) still waiting for a desired-stock decision. Rows stay until he fills them."""
+    H = {"Authorization": f"Bearer {google_token()}"}
+    out = []
+    try:
+        g = sheets_get(H, THRESH_SHEET, f"'{GLASS_TAB}'!A1:I3000")
+        gl = [r for r in g[1:] if len(r) > 8 and "🆕" in r[8] and not (r[7] if len(r) > 7 else "").strip()]
+        if gl:
+            out.append(f"🛡️ מגני מסך חדשים מאולפון: {len(gl)}\n" + "\n".join(f"• {r[2]} — {r[3]}" for r in gl[:15]))
+    except Exception:
+        pass
+    try:
+        rv = sheets_get(H, THRESH_SHEET, f"'{REVIEW_TAB}'!A1:I3000")
+        nw = [r for r in rv[1:] if len(r) > 8 and "🆕" in r[8] and not (r[7] if len(r) > 7 else "").strip()]
+        if nw:
+            out.append(f"📋 פריטים חדשים בקופה: {len(nw)}\n" + "\n".join(f"• {r[2]}" for r in nw[:15]))
+    except Exception:
+        pass
+    if out:
+        tg_send("⏳ ממתינים להחלטה שלך על יתרה רצויה (נשארים ברשימה עד שתמלא):\n\n" + "\n\n".join(out) +
+                f"\n\nממלאים בעמודה הצהובה ולוחצים 🔄:\nhttps://docs.google.com/spreadsheets/d/{THRESH_SHEET}/edit")
+
+
 def schedule_loop():
     done = set()
     while True:
@@ -1812,6 +1861,10 @@ def schedule_loop():
                 if n.weekday() == 6 and n.strftime("%H:%M") == "08:10" and tagg not in done:
                     done.add(tagg)
                     threading.Thread(target=lambda: _safe(allphone_glass_weekly), daemon=True).start()
+                tagp = f"{n.date()}-pending"
+                if n.strftime("%H:%M") == "09:30" and tagp not in done:
+                    done.add(tagp)
+                    threading.Thread(target=lambda: _safe(pending_new_reminder), daemon=True).start()
                 tagc = f"{n.date()}-catalog"
                 if n.strftime("%H:%M") == "07:40" and tagc not in done:
                     done.add(tagc)
