@@ -635,6 +635,10 @@ def do_job(job):
                 item_barcodes(c, job)
             elif name == "review_drop_devices":
                 review_drop_devices(job)
+            elif name == "item_update":
+                item_update(c, job)
+            elif name == "price_sync":
+                price_sync(job)
             elif name == "invoice":
                 texts, missing = open_invoice_pdfs(c, job.get("docs", []))
                 publish(job.get("sensor", "invoice"), f"{len(texts)} found",
@@ -1903,6 +1907,10 @@ def schedule_loop():
                 if n.strftime("%H:%M") == "09:30" and tagp not in done:
                     done.add(tagp)
                     threading.Thread(target=lambda: _safe(pending_new_reminder), daemon=True).start()
+                tagps = f"{n.date()}-pricesync"
+                if n.strftime("%H:%M") == "07:50" and tagps not in done:
+                    done.add(tagps)
+                    jobs.put({"job": "price_sync"})
                 tagc = f"{n.date()}-catalog"
                 if n.strftime("%H:%M") == "07:40" and tagc not in done:
                     done.add(tagc)
@@ -2453,39 +2461,8 @@ def item_create_one(c, it, dry=False):
         dbg["serial"] = r.is_checked()
     if it.get("extra_barcodes"):
         dbg["checks"]["ריבוי ברקודים"] = _check_box(m, "ריבוי ברקודים", True)
-    # consumer price list row
-    pr = m.locator(".ant-table-tbody tr").filter(has_text="מחירון צרכן").first
-    pr.locator(".anticon-edit").first.click()
-    time.sleep(1)
-    pi = pr.locator("input.ant-input-number-input").first
-    pi.click(); pi.press("Control+a"); pi.type(str(it["price"]), delay=30)
-    time.sleep(0.5)
-    dbg["price_row"] = _row_html(pr)
-    dbg["price_save"] = _row_save(pr)
-    # supplier cost row
-    sr = m.locator(".ant-table-tbody tr").filter(has_text="שקל ישראלי").first
-    sr.locator(".anticon-edit").first.click()
-    time.sleep(1)
-    dbg["sup_row_edit"] = _row_html(sr)
-    publish("item_dbg", "sup", {"dbg": dbg})
-    sel = sr.locator("td").first.locator(".ant-select-selection").first
-    sel.click()
-    time.sleep(0.8)
-    sin = sr.locator("td").first.locator("input.ant-select-search__field").first
-    if sin.count():
-        sin.type(str(it.get("supplier_name") or it["supplier"]), delay=40)
-        time.sleep(1.2)
-    opt = p.locator(".ant-select-dropdown:visible li").filter(has_text=re.compile(rf"(^|\D){re.escape(str(it['supplier']))}(\D|$)"))
-    dbg["sup_options"] = p.locator(".ant-select-dropdown:visible li").all_inner_texts()[:15]
-    if opt.count():
-        opt.first.click()
-        time.sleep(0.8)
-    ci = sr.locator("input.ant-input-number-input").first
-    if ci.count():
-        ci.click(); ci.press("Control+a"); ci.type(str(it["cost"]), delay=30)
-    time.sleep(0.5)
-    dbg["sup_row"] = _row_html(sr)
-    dbg["sup_save"] = _row_save(sr)
+    dbg.update(_edit_price_row(m, it["price"]))
+    dbg.update(_edit_supplier_row(p, m, it.get("supplier"), it.get("supplier_name"), it["cost"]))
     dbg["form_text"] = m.inner_text()[-1500:]
     dbg["values"] = m.evaluate("(e) => [...e.querySelectorAll('input')].filter(x=>x.offsetParent!==null && x.type!=='checkbox' && x.type!=='radio').map(x=>x.id+'='+x.value)")
     if dry:
@@ -2505,6 +2482,164 @@ def item_create_one(c, it, dry=False):
         except Exception as e:
             dbg["extra"] = "ERR " + str(e)[:200]
     return {"code": code, "saved": True, "dbg": dbg}
+
+
+def _edit_price_row(m, price):
+    dbg = {}
+    pr = m.locator(".ant-table-tbody tr").filter(has_text="מחירון צרכן").first
+    pr.locator(".anticon-edit").first.click()
+    time.sleep(1)
+    pi = pr.locator("input.ant-input-number-input").first
+    pi.click(); pi.press("Control+a"); pi.type(str(price), delay=30)
+    time.sleep(0.5)
+    dbg["price_row"] = _row_html(pr)
+    dbg["price_save"] = _row_save(pr)
+    return dbg
+
+
+def _edit_supplier_row(p, m, supplier, supplier_name, cost):
+    """Edit the first supplier-cost row: optionally change the supplier, set the cost (before VAT)."""
+    dbg = {}
+    sr = m.locator(".ant-table-tbody tr").filter(has_text="שקל ישראלי").first
+    sr.locator(".anticon-edit").first.click()
+    time.sleep(1)
+    if supplier or supplier_name:
+        sel = sr.locator("td").first.locator(".ant-select-selection").first
+        sel.click()
+        time.sleep(0.8)
+        sin = sr.locator("td").first.locator("input.ant-select-search__field").first
+        if sin.count():
+            sin.type(str(supplier_name or supplier), delay=40)
+            time.sleep(1.2)
+        opts = p.locator(".ant-select-dropdown:visible li")
+        dbg["sup_options"] = opts.all_inner_texts()[:15]
+        if supplier:
+            opt = opts.filter(has_text=re.compile(rf"(^|\D){re.escape(str(supplier))}(\D|$)"))
+        else:
+            opt = opts.filter(has_text=str(supplier_name))
+        if opt.count():
+            opt.first.click()
+            time.sleep(0.8)
+            dbg["sup_pick"] = True
+        else:
+            dbg["sup_pick"] = False
+    if cost is not None:
+        ci = sr.locator("input.ant-input-number-input").first
+        if ci.count():
+            ci.click(); ci.press("Control+a"); ci.type(str(cost), delay=30)
+    time.sleep(0.5)
+    dbg["sup_row"] = _row_html(sr)
+    dbg["sup_save"] = _row_save(sr)
+    return dbg
+
+
+def item_update(c, job):
+    """Change price (incl. VAT), supplier cost (before VAT) and/or supplier of an existing item."""
+    p = c.page
+    code = str(job["code"])
+    dbg = {}
+    try:
+        m = _open_item(c, code)
+        if job.get("price") is not None:
+            dbg.update(_edit_price_row(m, job["price"]))
+        if job.get("cost") is not None or job.get("supplier") or job.get("supplier_name"):
+            dbg.update(_edit_supplier_row(p, m, job.get("supplier"), job.get("supplier_name"), job.get("cost")))
+        dbg["form_tail"] = m.inner_text()[-500:]
+        m.get_by_role("button", name="שמור", exact=True).last.click()
+        time.sleep(3)
+        dbg["saved"] = not m.is_visible()
+    except Exception as e:
+        log(traceback.format_exc())
+        dbg["error"] = str(e)[:300]
+    res = {"code": code, **dbg}
+    publish(job.get("sensor", "item_update"), "done" if dbg.get("saved") else "error", {"result": res})
+    if dbg.get("saved") and job.get("price_last"):
+        try:
+            last = json.load(open(PRICE_LAST_FILE))
+        except Exception:
+            last = {}
+        last.update(job["price_last"])
+        json.dump(last, open(PRICE_LAST_FILE, "w"))
+    if job.get("notify") and dbg.get("saved"):
+        tg_send(job["notify"])
+    elif job.get("notify"):
+        tg_send(f"⚠️ לא הצלחתי לעדכן בקופה את {job.get('name') or code} — אבדוק.")
+    return res
+
+
+PRICE_FILE_ID = "1A4VPiQDODTWOLBHYLw8Be5QXbPWnKg6A"     # Ran's "מחירון איפונים 18.xlsx" in Drive
+PRICE_MAP_FILE = "/data/price_map.json"
+PRICE_LAST_FILE = "/data/price_last.json"
+PRICE_MAP_SEED = {"iphone18pro256gb": "195951416465", "iphone18pro512gb": "195951416502",
+                  "iphone18pro1t": "195951416540", "iphone18promax256gb": "195951410821",
+                  "iphone18promax512gb": "195951410869", "iphone18promax1t": "195951410906"}
+
+
+def _pnorm(name):
+    n = re.sub(r"[^a-z0-9]", "", str(name or "").lower())
+    return re.sub(r"1tb$", "1t", n)
+
+
+def price_sync(job):
+    """Daily: read Ran's price-list Excel from Drive; for rows whose cost/price changed, update the register.
+    Columns: A device name, B cost incl. VAT, D sale price incl. VAT."""
+    import io
+    import openpyxl
+    H = {"Authorization": f"Bearer {google_token()}"}
+    fid = job.get("file_id") or options().get("price_file_id") or PRICE_FILE_ID
+    r = requests.get(f"https://www.googleapis.com/drive/v3/files/{fid}?alt=media", headers=H, timeout=60)
+    if r.status_code != 200:
+        msg = f"price sync: cannot read the price file ({r.status_code})"
+        log(msg)
+        publish("price_sync", "no access", {"error": r.text[:300]})
+        if job.get("notify_errors", True):
+            tg_send("⚠️ לא הצלחתי לקרוא את קובץ המחירון בדרייב (מחירון איפונים 18). "
+                    "צריך לשתף אותו (צפייה) עם ranly-bot@home-assistent-517920.iam.gserviceaccount.com")
+        return
+    ws = openpyxl.load_workbook(io.BytesIO(r.content), data_only=True).worksheets[0]
+    try:
+        pmap = json.load(open(PRICE_MAP_FILE))
+    except Exception:
+        pmap = dict(PRICE_MAP_SEED)
+        json.dump(pmap, open(PRICE_MAP_FILE, "w"))
+    try:
+        last = json.load(open(PRICE_LAST_FILE))
+    except Exception:
+        last = {}
+    rows, unmapped, queued = [], [], []
+    for row in ws.iter_rows(values_only=True):
+        if not row or not row[0]:
+            continue
+        name = str(row[0]).strip()
+        cost = row[1] if len(row) > 1 else None
+        price = row[3] if len(row) > 3 else None
+        if not isinstance(cost, (int, float)) or not isinstance(price, (int, float)):
+            continue
+        key = _pnorm(name)
+        code = pmap.get(key)
+        if not code:
+            unmapped.append(name)
+            continue
+        cur = {"price": round(float(price), 2), "cost_incl": round(float(cost), 2)}
+        rows.append({"name": name, "code": code, **cur})
+        if job.get("seed"):          # the register already holds these values: just remember them
+            last[code] = cur
+            continue
+        if job.get("force") or last.get(code) != cur:
+            old = last.get(code)
+            txt = (f"💰 עודכן בקופה: {name}\n"
+                   f"מחיר ללקוח: {cur['price']:,.0f} ₪ כולל מע\"מ"
+                   + (f" (היה {old['price']:,.0f})" if old and old.get("price") != cur["price"] else "")
+                   + f"\nעלות: {cur['cost_incl']:,.0f} ₪ כולל מע\"מ"
+                   + (f" (היה {old['cost_incl']:,.0f})" if old and old.get("cost_incl") != cur["cost_incl"] else ""))
+            jobs.put({"job": "item_update", "code": code, "name": name, "price": cur["price"],
+                      "cost": round(cur["cost_incl"] / 1.18, 2), "notify": txt if old else None,
+                      "price_last": {code: cur}})
+            queued.append(name)
+    if job.get("seed"):
+        json.dump(last, open(PRICE_LAST_FILE, "w"))
+    publish("price_sync", len(queued), {"rows": rows, "queued": queued, "unmapped": unmapped})
+    log(f"price sync: {len(rows)} rows, {len(queued)} to update, unmapped {unmapped}")
 
 
 def _item_tag(p, m, tag):
