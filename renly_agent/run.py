@@ -570,6 +570,10 @@ def do_job(job):
         h = hide_repairs(nums)
         status(f"hidden repairs: {len(h)}", name)
         return
+    if name in ("cart_add", "cart_view"):
+        woo_job(job)
+        status("idle", name)
+        return
     if name == "menu":
         tg_menu()
         status("idle", name)
@@ -2182,6 +2186,177 @@ def draft_delete(c, job):
         out[num] = {"deleted": gone, "popup": ptxt[:200]}
     log(f"draft_delete: {json.dumps(out, ensure_ascii=False)}")
     publish("draft_delete", "done", {"result": out})
+
+
+# ---------------------------------------------------------------- supplier carts (WooCommerce) — cart only, never checkout
+WOO_SITES = {"allphone": "https://allphone.co.il", "gstrix": "https://gstrix.co.il"}
+WOO_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+
+
+class Woo:
+    def __init__(self, site):
+        if site not in WOO_SITES:
+            raise RuntimeError(f"unknown site {site}")
+        self.site, self.base = site, WOO_SITES[site]
+        self.cfile = f"/data/{site}_cookies.json"
+        self.s = requests.Session()
+        self.s.headers["User-Agent"] = WOO_UA
+        try:
+            for k, v in json.load(open(self.cfile)).items():
+                self.s.cookies.set(k, v)
+        except Exception:
+            pass
+        self.rest_nonce = None
+
+    def save(self):
+        try:
+            json.dump(requests.utils.dict_from_cookiejar(self.s.cookies), open(self.cfile, "w"))
+        except Exception:
+            pass
+
+    @staticmethod
+    def _logged(html):
+        return bool(re.search(r"customer-logout|woocommerce-MyAccount-navigation|action=logout|wp-logout", html))
+
+    def _nonce_from(self, html):
+        m = (re.search(r'createNonceMiddleware\(\s*"([0-9a-f]{6,})"', html) or
+             re.search(r'"nonce"\s*:\s*"([0-9a-f]{6,})"', html) or
+             re.search(r'wpApiSettings[^;]*?"nonce":"([0-9a-f]+)"', html))
+        if m:
+            self.rest_nonce = m.group(1)
+
+    def login(self):
+        o = options()
+        user, pw = (o.get(f"{self.site}_user") or "").strip(), o.get(f"{self.site}_password") or ""
+        r = self.s.get(self.base + "/my-account/", timeout=40)
+        if self._logged(r.text):
+            self._nonce_from(r.text)
+            return True
+        if not user or not pw:
+            raise RuntimeError(f"חסרים שם משתמש/סיסמה של {self.site} בהגדרות התוסף")
+        m = re.search(r'name="woocommerce-login-nonce"\s+value="([^"]+)"', r.text)
+        if not m:
+            raise RuntimeError("לא נמצא טופס התחברות באתר")
+        data = {"username": user, "password": pw, "woocommerce-login-nonce": m.group(1),
+                "_wp_http_referer": "/my-account/", "login": "login", "rememberme": "forever"}
+        r = self.s.post(self.base + "/my-account/", data=data, timeout=40,
+                        headers={"Referer": self.base + "/my-account/"})
+        if not self._logged(r.text):
+            err = re.search(r'woocommerce-error[^>]*>(.*?)</', r.text, re.S)
+            raise RuntimeError("ההתחברות נכשלה" + (": " + re.sub("<[^>]+>", "", err.group(1)).strip()[:120] if err else ""))
+        self._nonce_from(r.text)
+        if not self.rest_nonce:
+            self._nonce_from(self.s.get(self.base + "/cart/", timeout=40).text)
+        self.save()
+        log(f"{self.site}: logged in")
+        return True
+
+    def _api(self, method, path, **kw):
+        h = kw.pop("headers", {})
+        if self.rest_nonce:
+            h["X-WP-Nonce"] = self.rest_nonce
+        if getattr(self, "store_nonce", None):
+            h["Nonce"] = self.store_nonce
+        r = self.s.request(method, self.base + "/wp-json/wc/store/v1" + path, headers=h, timeout=40, **kw)
+        n = r.headers.get("Nonce") or r.headers.get("X-WC-Store-API-Nonce")
+        if n:
+            self.store_nonce = n
+        return r
+
+    def cart(self):
+        r = self._api("GET", "/cart")
+        r.raise_for_status()
+        j = r.json()
+        items = [{"id": it.get("id"), "name": re.sub("<[^>]+>", "", it.get("name") or ""), "qty": it.get("quantity"),
+                  "sku": it.get("sku"), "key": it.get("key"),
+                  "price": int((it.get("prices") or {}).get("price") or 0) / 100} for it in j.get("items", [])]
+        tot = j.get("totals") or {}
+        return {"items": items, "count": len(items),
+                "total": int(tot.get("total_price") or 0) / 100, "customer": bool(j.get("billing_address", {}).get("email"))}
+
+    def resolve(self, q):
+        """q: product id, product URL, barcode/SKU or name -> (id, name, purchasable, in_stock)."""
+        q = str(q).strip()
+        if q.isdigit() and len(q) <= 8:
+            r = self._api("GET", f"/products/{q}")
+            if r.ok:
+                p = r.json()
+                return p
+        if q.startswith("http"):
+            html = self.s.get(q, timeout=40).text
+            m = re.search(r'name="add-to-cart"\s+value="(\d+)"', html) or re.search(r"postid-(\d+)", html)
+            if m:
+                return self._api("GET", f"/products/{m.group(1)}").json()
+        for params in ({"sku": q}, {"search": q, "per_page": 5}):
+            r = self._api("GET", "/products", params=params)
+            if r.ok and r.json():
+                return r.json()[0]
+        # site search (finds barcodes the API search misses); a single hit redirects to the product
+        r = self.s.get(self.base + "/", params={"s": q, "post_type": "product"}, timeout=40)
+        m = re.search(r'name="add-to-cart"\s+value="(\d+)"', r.text) or re.search(r"single-product[^\"]*postid-(\d+)", r.text)
+        if m:
+            return self._api("GET", f"/products/{m.group(1)}").json()
+        return None
+
+    def add(self, pid, qty):
+        r = self._api("POST", "/cart/add-item", json={"id": int(pid), "quantity": int(qty)})
+        if r.status_code == 401 or r.status_code == 403:
+            # fall back to the classic add-to-cart link (works with the logged-in cookies)
+            r2 = self.s.get(self.base + "/", params={"add-to-cart": pid, "quantity": qty}, timeout=40)
+            return r2.ok, "classic"
+        try:
+            msg = r.json().get("message", "")
+        except Exception:
+            msg = r.text[:200]
+        return r.ok, re.sub("<[^>]+>", "", msg)[:200]
+
+
+def woo_job(job):
+    name = job["job"]
+    site = job.get("site", "allphone")
+    w = Woo(site)
+    out = {"site": site}
+    try:
+        w.login()
+        if name == "cart_add":
+            before = {(i["id"]): i["qty"] for i in w.cart()["items"]}
+            res = []
+            for it in job.get("items", []):
+                q = it.get("id") or it.get("url") or it.get("barcode") or it.get("query")
+                p = w.resolve(q)
+                if not p:
+                    res.append({"q": q, "ok": False, "why": "לא נמצא באתר"})
+                    continue
+                pname = re.sub("<[^>]+>", "", p.get("name", ""))
+                if p.get("type") == "variable":
+                    res.append({"q": q, "ok": False, "name": pname, "why": "מוצר עם צבעים — צריך לבחור צבע"})
+                    continue
+                if not p.get("is_in_stock", True):
+                    res.append({"q": q, "ok": False, "name": pname, "why": "אזל באתר"})
+                    continue
+                if p.get("id") in before and not it.get("allow_more"):
+                    res.append({"q": q, "ok": False, "name": pname, "why": f"כבר בסל ({before[p['id']]})"})
+                    continue
+                ok, msg = w.add(p["id"], it.get("qty", 1))
+                res.append({"q": q, "ok": ok, "name": pname, "id": p["id"], "qty": it.get("qty", 1), "why": "" if ok else msg})
+            out["added"] = res
+        out["cart"] = w.cart()
+        w.save()
+        state = "ok"
+    except Exception as e:
+        log(traceback.format_exc())
+        out["error"] = str(e)[:300]
+        state = "error"
+    publish(job.get("sensor", f"cart_{site}"), state, out)
+    if job.get("notify"):
+        lines = [f"🛒 {site}: " + ("הסל עודכן" if state == "ok" else "שגיאה — " + out.get("error", ""))]
+        for r in out.get("added", []):
+            lines.append(("✅ " if r["ok"] else "❌ ") + (r.get("name") or str(r["q"]))[:60] + ("" if r["ok"] else f" — {r['why']}"))
+        if out.get("cart"):
+            lines.append(f"בסל עכשיו: {out['cart']['count']} שורות, ₪{out['cart']['total']:.2f} (כולל מע\"מ)")
+        tg_send("\n".join(lines))
+    return out
 
 
 def serials_check(c, job):

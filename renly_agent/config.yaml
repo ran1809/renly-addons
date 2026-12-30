@@ -1,5 +1,5 @@
 name: Renly Agent
-version: "0.9.44"
+version: "0.9.45"
 slug: renly_agent
 description: קורא דוחות מ-CashOnTab (קריאה בלבד) ומעביר אותם לסוכן של רנלי דרך Home Assistant
 url: https://github.com/ran1809/renly-addons
@@ -27,6 +27,10 @@ options:
   google_service_account: ""
   routine_url: ""
   routine_token: ""
+  allphone_user: ""
+  allphone_password: ""
+  gstrix_user: ""
+  gstrix_password: ""
 schema:
   cashontab_url: url
   cashontab_company: str
@@ -40,3 +44,7 @@ schema:
   google_service_account: password?
   routine_url: str?
   routine_token: password?
+  allphone_user: str?
+  allphone_password: password?
+  gstrix_user: str?
+  gstrix_password: password?
