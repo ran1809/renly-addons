@@ -3417,6 +3417,16 @@ def _gnorm(t):
 def _expand(model):
     """'Samsung A05s/A06' -> ['samsung a05s','samsung a06']; keeps the series prefix."""
     parts = [p.strip() for p in model.split("/")]
+    # "16/17 Pro Max" -> 16 Pro Max + 17 Pro Max; "6/7/8 Plus" -> all Plus; but "13/13 Pro" stays 13 + 13 Pro
+    last = parts[-1].split()
+    if len(parts) > 1 and len(last) >= 2 and last[0].isdigit():
+        suf = " ".join(last[1:])
+        lead = parts[0].split()
+        for i in range(len(parts) - 1):
+            toks = parts[i].split()
+            num = toks[-1] if toks else ""
+            if num.isdigit() and num != last[0] and (i > 0 or len(toks) >= 1):
+                parts[i] = parts[i] + " " + suf
     first = parts[0].split()
     pre = []
     for tok in first:
