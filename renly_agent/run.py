@@ -5188,7 +5188,7 @@ CATALOG_KNOWN = "/data/catalog_known.json"
 REVIEW_TAB = "פריטים בלי החלטה"
 SKIP_ITEM_RE = re.compile(r"^(כללי|פריט הנחה|הנחה|הנחות|קוד למודול|תיקון$)")
 DEVICE_ITEM_RE = re.compile(r"iphone|\bip ?1\d|איפון|galaxy|samsung|xiaomi|שיאומי|redmi|poco|nokia|easy ?phone|pixel|honor|oppo|"
-                            r"motorola|realme|oneplus|\bipad\b|\btab\b|טאבלט|blackview|\bzte\b|alcatel|^מכשיר", re.I)
+                            r"motorola|realme|oneplus|\bnote ?\d|smart kids|\bipad\b|\btab\b|טאבלט|blackview|\bzte\b|alcatel|^מכשיר", re.I)
 ACCESSORY_RE = re.compile(r"כבל|מטען|smartag|\btag\b|airtag|מעמד|שעון|מצלמ|ראש טעינה|watch|\bband\b|אוזני|מתאם|מפצל|flashdrive|buds|כיסוי|מגן|זכוכית|סוללה|מחזיק|רצועה|עט", re.I)
 
 
