@@ -1410,8 +1410,15 @@ def refresh_local(job):
                         th = []
                     t = next((x for x in th if bc and (str(x.get("b")) == bc or str(x.get("c")) == bc)), None)
                     ti = _sup_guess(a.get("supplier") or (t or {}).get("s"), sups)
+                    how = None
+                    if ti is None and bc:
+                        gs, how = supplier_by_barcode(bc, doc, sups)
+                        ti = _sup_guess(gs, sups) if gs else None
                     if ti is None:
                         ti = next((k for k, n in enumerate(sups) if "לא משויך" in n), len(sups) - 1)
+                        how = None
+                    if how:
+                        a["note_text"] = ((str(a.get("note_text") or "") + " · ").lstrip(" ·") + f"ספק לפי: {how}")
                     dup = odoc_find(doc, bc, name)
                     if dup and (not a.get("supplier") or dup.get("ti") == ti):
                         a["done_note"] = f" ✔️ כבר ברשימת ההזמנה (#{dup.get('n')})"
@@ -4432,6 +4439,74 @@ def _kind_of(name):
     if re.search(r"galaxy|iphone \d+ ?\d+gb|\d+gb רשמי|מכשיר", n):
         return "מכשיר"
     return "אביזר"
+
+
+BC_SUP_FILE = "/data/barcode_supplier.json"
+# seeds learned from supplier invoices (GSM Capital SI260004098, 29.12.2026)
+BC_PREFIX_SEED = {"729012085": "GSM Capital", "489524840": "GSM Capital"}
+
+
+def _bc_map():
+    try:
+        return json.load(open(BC_SUP_FILE))
+    except Exception:
+        return {"exact": {}, "prefix": dict(BC_PREFIX_SEED)}
+
+
+def bc_learn(bc, sup):
+    """Remember barcode -> supplier (exact, and its 9-digit company prefix)."""
+    bc = re.sub(r"\D", "", str(bc or ""))
+    if len(bc) < 8 or not sup or "לא משויך" in sup:
+        return
+    m = _bc_map()
+    m.setdefault("exact", {})[bc] = sup
+    if len(bc) >= 12:
+        m.setdefault("prefix", {})[bc[:9]] = sup
+    json.dump(m, open(BC_SUP_FILE, "w"), ensure_ascii=False)
+
+
+def supplier_by_barcode(bc, doc=None, sups=None):
+    """Best guess of the supplier for a barcode. Returns (supplier name, how) or (None, None)."""
+    bc = re.sub(r"\D", "", str(bc or ""))
+    if len(bc) < 6:
+        return None, None
+    m = _bc_map()
+    if bc in m.get("exact", {}):
+        return m["exact"][bc], "ברקוד שכבר הוזמן מהספק"
+    # rows already in the order list with the same barcode / company prefix
+    if doc is not None and sups:
+        same, pref = None, None
+        for ti, (h, t) in enumerate(odoc_tables(doc)):
+            nm = sups[ti] if ti < len(sups) else ""
+            if "לא משויך" in nm:
+                continue
+            for r in t["table"]["tableRows"][1:]:
+                c = r["tableCells"]
+                if len(c) < 7:
+                    continue
+                txt = _cell_txt(c[6]) + " " + _cell_txt(c[2])
+                for b in re.findall(r"\d{8,14}", txt):
+                    bc_learn(b, nm)
+                    if b == bc:
+                        same = nm
+                    elif len(bc) >= 12 and b[:9] == bc[:9]:
+                        pref = pref or nm
+        if same:
+            return same, "אותו ברקוד כבר ברשימה אצל הספק"
+        if pref:
+            return pref, "ברקוד של אותו יצרן כבר ברשימה אצל הספק"
+    if len(bc) >= 12 and bc[:9] in m.get("prefix", {}):
+        return m["prefix"][bc[:9]], "ברקוד של יצרן שמגיע מהספק הזה"
+    # ask the supplier sites (single exact hit only)
+    for site, nm in (("allphone", "אולפון"), ("gstrix", "סטריקס")):
+        try:
+            w = Woo(site)
+            r = w.s.get(w.base + "/", params={"s": bc, "post_type": "product"}, timeout=25)
+            if "single-product" in r.text and bc in r.text:
+                return nm, f"נמצא באתר {nm} לפי הברקוד"
+        except Exception:
+            pass
+    return None, None
 
 
 def _sup_guess(sup, names):
