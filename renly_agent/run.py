@@ -2572,7 +2572,7 @@ B_TEAM = "👥 דיווחי צוות"
 B_INVOICE = "🧾 שחזור חשבונית"
 B_ORDER = "➕ הוסף להזמנה"
 MENU_KEYBOARD = {"keyboard": [[B_SALES, B_RETURNS], [B_COST, B_STOCK], [B_DEVICES, B_LAB],
-                              [B_GENERAL, B_STAFF], [B_COMPARE, B_LOW], [B_TEAM, B_ASK], [B_INVOICE, B_ORDER], [B_GLASS, B_ALERTS]],
+                              [B_GENERAL, B_STAFF], [B_COMPARE, B_LOW], [B_TEAM, B_ASK], [B_INVOICE, B_ORDER], [B_GLASS, B_ALERTS], ["💳 מחשבון תשלומים"]],
                  "resize_keyboard": True, "is_persistent": True}
 
 ALERTS_TEXT = """🔔 ההתראות שלך — הבוט בודק את הקופה כל 20 דקות בשעות הפתיחה, ושולח הודעה רק כשקורה אחד מאלה:
@@ -3355,7 +3355,7 @@ T_HINT = {T_MISSING: "📦 כתוב את שם המוצר, או צלם אותו /
           T_DEFECT: "⚠️ איזה מוצר, מה הבעיה, ומאיזה ספק אם ידוע. אפשר לצלם.",
           T_NOTE: "📝 כתוב לרן כל דבר — הערה, בקשה, משהו שקרה. אפשר גם לצלם או להקליט."}
 T_STAFF = ["אביחי", "רן"]
-TEAM_KB = {"keyboard": [[T_MISSING, T_ASKED], [T_WAITING, T_DEFECT], [T_NOTE, T_INVOICE], ["🛡️ מגן מסך תואם"]], "resize_keyboard": True, "is_persistent": True}
+TEAM_KB = {"keyboard": [[T_MISSING, T_ASKED], [T_WAITING, T_DEFECT], [T_NOTE, T_INVOICE], ["🛡️ מגן מסך תואם", "💳 מחשבון תשלומים"]], "resize_keyboard": True, "is_persistent": True}
 
 
 def team_tok():
@@ -3681,6 +3681,15 @@ def team_loop():
                 team_send(chat, "🔍 מחפש חשבונית בקופה…")
                 jobs.put({"job": "bot", "cmd": "invoice", "q": INV_RE.sub("", text).strip(), "to": "team", "chat": chat})
                 continue
+            if text == B_PAY:
+                flow[chat] = {"kind": "pay"}
+                team_send(chat, PAY_HELP)
+                continue
+            if ((flow.get(chat) or {}).get("kind") == "pay" and re.search(r"\d", text or "")) or \
+               (PAY_Q_RE.search(text or "") and re.search(r"\d", text or "") and not (flow.get(chat) or {}).get("who")):
+                flow.pop(chat, None)
+                team_send(chat, pay_calc(text) or PAY_HELP)
+                continue
             if text == B_GLASS:
                 flow[chat] = {"kind": "glass"}
                 team_send(chat, GLASS_HELP)
@@ -3737,6 +3746,59 @@ def team_loop():
 
 # ---------------------------------------------------------------- compatible screen protector lookup (both bots)
 GLASS_GROUP_TAB = "מגני מסך לפי קבוצה"
+# ---------------------------------------------------------------- installments calculator
+B_PAY = "💳 מחשבון תשלומים"
+CARD_FEE_PCT = 0.71  # Isracard clearing fee before VAT (agreement 09/08/2023)
+PAY_VAT = 1.18       # fees are shown and charged including VAT (Ran, 30.12.2026)
+# discount rate (שיעור ניכיון) by number of payments — from the acquirer's table (07/08/2023)
+PAY_DISCOUNT = [0, 0, 0.292, 0.584, 0.877, 1.17, 1.464, 1.759, 2.054, 2.349, 2.645, 2.942, 3.239,
+                3.921, 4.252, 4.584, 4.917, 5.25, 5.584, 5.919, 6.254, 6.59, 6.927, 7.264, 7.602]
+PAY_Q_RE = re.compile(r"(תשלומ|^\s*עסקה\s+[\d.,]+)")
+PAY_HELP = ("💳 כתוב סכום ומספר תשלומים — למשל: 3500 12 תשלומים, או עסקה 3.5 ב-12.\n"
+            "אפשר גם רק סכום (למשל 3500) ואראה את כל האפשרויות מ-1 עד 12 תשלומים.")
+
+
+def _money(x):
+    return f"₪{x:,.0f}" if abs(x - round(x)) < 0.005 else f"₪{x:,.2f}"
+
+
+def pay_calc(text):
+    t = text.replace(",", "")
+    nums = re.findall(r"\d+(?:\.\d+)?", t)
+    if not nums:
+        return None
+    m = re.search(r"(\d+)\s*-?\s*תשלומ", t) or re.search(r"(?:ב|ל)-?\s*(\d+)\s*(?:תשלומ|$)", t)
+    n = int(m.group(1)) if m else None
+    amt_s = next((x for x in nums if not (m and x == m.group(1) and nums.index(x) > 0)), nums[0])
+    amt = float(amt_s)
+    if amt < 100:          # "3.5" = 3,500
+        amt *= 1000
+    if n is None and len(nums) >= 2:
+        cand = int(float(nums[1]))
+        n = cand if 1 <= cand <= 24 else None
+    if n is not None and not 1 <= n <= 24:
+        return "😕 אפשר לחשב בין 1 ל-24 תשלומים."
+
+    def row(k):
+        rate = (CARD_FEE_PCT + PAY_DISCOUNT[k]) * PAY_VAT / 100
+        charge = amt / (1 - rate)
+        return rate, amt * rate, charge
+    if n:
+        rate, fee, charge = row(n)
+        return (f"💳 עסקה של {_money(amt)} ב-{n} תשלומים\n"
+                f"עמלה כולל מע״מ: סליקה {CARD_FEE_PCT*PAY_VAT:.3f}% + ניכיון {PAY_DISCOUNT[n]*PAY_VAT:.3f}% = {rate*100:.3f}%\n"
+                f"💸 אם גובים {_money(amt)} — העמלה {_money(fee)}, נשאר לך {_money(amt - fee)}\n"
+                f"✅ כדי שיישאר לך {_money(amt)} — לגבות {_money(charge)} (תוספת {_money(charge - amt)})\n"
+                f"   כל תשלום: {_money(charge / n)}\n"
+                f"(כל הסכומים כולל מע״מ · לפי הסכם ישראכרט וטבלת הניכיון)")
+    lines = [f"💳 {_money(amt)} — כמה לגבות כדי שיישאר לך {_money(amt)} (כולל מע״מ):"]
+    for k in range(1, 13):
+        rate, fee, charge = row(k)
+        lines.append(f"{k} תש׳: {_money(charge)} (+{_money(charge - amt)}) · {_money(charge / k)} לחודש")
+    lines.append("לפירוט של מספר אחר (עד 24) כתוב למשל: 3500 18 תשלומים")
+    return "\n".join(lines)
+
+
 GLASS_Q_RE = re.compile(r"^\s*(?:מגן\s*מסך\s*תואם|מגן\s*תואם|מגן\s*מסך|מגן|זכוכית\s*תואמת|זכוכית|תואם)\s+(.+)$")
 GLASS_HELP = "🛡️ כתוב דגם — למשל A34, S24, 15 פרו, Redmi Note 13 — ואראה איזה מגן מתאים ואילו דגמים חולקים אותו."
 _glass_cache = {"t": 0, "rows": []}
@@ -5030,7 +5092,7 @@ def tg_menu():
     tg_send("📋 התפריט של רנלי — לחץ על כפתור.\nכדי לחפש מוצר אפשר גם פשוט לכתוב את השם או הברקוד.", keyboard=True)
 
 
-ALL_BUTTONS = {B_SALES, B_RETURNS, B_COST, B_STOCK, B_DEVICES, B_LAB, B_GENERAL, B_STAFF, B_COMPARE, B_LOW, B_ALERTS, B_ASK, B_TEAM, B_INVOICE, B_ORDER, B_GLASS}
+ALL_BUTTONS = {B_SALES, B_RETURNS, B_COST, B_STOCK, B_DEVICES, B_LAB, B_GENERAL, B_STAFF, B_COMPARE, B_LOW, B_ALERTS, B_ASK, B_TEAM, B_INVOICE, B_ORDER, B_GLASS, "💳 מחשבון תשלומים"}
 INV_RE = re.compile(r"^\s*(?:שחזור|חשבונית)\s*[:\-]?\s*")
 ORDER_RE = re.compile(r"^\s*(?:תוסיף|הוסף|תכניס|להוסיף)\s+(?:לרשימת\s+ה?הזמנות|לרשימה|להזמנה|להזמנות)\s*[:,\-.]?\s*")
 
@@ -5206,6 +5268,13 @@ def bot_loop():
                 lines.append("\nלחיבור עובד חדש: שיחפש בטלגרם את הבוט „צוות רנלי” וילחץ Start — תקבל כאן בקשה לאישור.")
                 kb = [[{"text": f"❌ הסר את {v.get('name')}", "callback_data": f"tmrm:{k}"}] for k, v in mem.items()]
                 tg_send("\n".join(lines), inline={"inline_keyboard": kb} if kb else None)
+            elif text == B_PAY:
+                pending = "pay"
+                tg_send(PAY_HELP)
+            elif (pending == "pay" and re.search(r"\d", text) and text not in ALL_BUTTONS) or \
+                    (PAY_Q_RE.search(text) and re.search(r"\d", text)):
+                pending = None
+                tg_send(pay_calc(text) or PAY_HELP, keyboard=True)
             elif text == B_GLASS:
                 pending = "glass"
                 tg_send(GLASS_HELP)
