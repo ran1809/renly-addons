@@ -631,6 +631,8 @@ def do_job(job):
                 draft_delete(c, job)
             elif name == "item_create":
                 item_create(c, job)
+            elif name == "item_barcodes":
+                item_barcodes(c, job)
             elif name == "invoice":
                 texts, missing = open_invoice_pdfs(c, job.get("docs", []))
                 publish(job.get("sensor", "invoice"), f"{len(texts)} found",
@@ -2440,6 +2442,13 @@ def item_create_one(c, it, dry=False):
     time.sleep(0.5)
     m.locator("#mShortName-input").fill(it["name"][:40])
     dbg["checks"] = {k: _check_box(m, k, True) for k in ("פעיל", "למכירה", "מנוהל מלאי")}
+    if it.get("tag"):
+        dbg["tag"] = _item_tag(p, m, it["tag"])
+    if it.get("serial") is not None:
+        r = m.locator("input[type=radio]").nth(int(it["serial"]))
+        r.check(force=True)
+        time.sleep(0.4)
+        dbg["serial"] = r.is_checked()
     if it.get("extra_barcodes"):
         dbg["checks"]["ריבוי ברקודים"] = _check_box(m, "ריבוי ברקודים", True)
     # consumer price list row
@@ -2484,7 +2493,84 @@ def item_create_one(c, it, dry=False):
     m.get_by_role("button", name="שמור", exact=True).last.click()   # saves the item (Ran asked to open it)
     time.sleep(3)
     dbg["after_save"] = p.locator(".ant-message, .ant-notification, .ant-modal-confirm").all_inner_texts()[:3]
+    if it.get("extra_barcodes"):
+        dbg["extra"] = item_add_barcodes(c, code, it["extra_barcodes"])
     return {"code": code, "saved": True, "dbg": dbg}
+
+
+def _item_tag(p, m, tag):
+    """tag = {"code": "30001", "name": "מכשירים"}: pick it in the 'בחירת תגיות' picker."""
+    m.locator("textarea").first.click()
+    time.sleep(2)
+    tm = p.locator(".ant-modal-wrap:visible .ant-modal", has_text="בחירת תגיות").last
+    si = tm.locator("input[type=text]").first
+    si.fill(tag["name"])
+    si.press("Enter")
+    time.sleep(2)
+    row = tm.locator(".ant-table-tbody tr").filter(has_text=str(tag["code"])).first
+    ok = False
+    if row.count():
+        cb = row.locator("input[type=checkbox]").first
+        cb.check(force=True)
+        time.sleep(0.5)
+        ok = cb.is_checked()
+    tm.get_by_role("button", name="סגור").first.click()
+    time.sleep(1.5)
+    return {"ok": ok, "field": m.locator("textarea").first.input_value()}
+
+
+def _open_item(c, code):
+    p = c.page
+    c.home()
+    c.menu("פריטים")
+    time.sleep(1.5)
+    fi = p.locator("input[placeholder='קלט סינון']").first
+    fi.fill(str(code))
+    fi.press("Enter")
+    time.sleep(3)
+    row = p.locator("main .ant-table-tbody tr").filter(has_text=str(code)).first
+    row.locator(".anticon-edit").first.click()
+    time.sleep(3)
+    return p.locator(".ant-modal-wrap:visible .ant-modal", has_text="יצירת/עריכת פריט").last
+
+
+def item_add_barcodes(c, code, extras):
+    """extras = [{"barcode": "...", "desc": "..."}]: add rows under 'רשימת ריבוי ברקודים'."""
+    p = c.page
+    m = _open_item(c, code)
+    _check_box(m, "ריבוי ברקודים", True)
+    m.get_by_text("רשימת ריבוי ברקודים", exact=True).first.click()
+    time.sleep(3)
+    bm = p.locator(".ant-modal-wrap:visible .ant-modal", has_text="עדכון פריט מרובה ברקודים").last
+    out = []
+    for ex in extras:
+        bc = str(ex["barcode"] if isinstance(ex, dict) else ex)
+        if bm.locator(".ant-table-tbody").first.inner_text().find(bc) >= 0:
+            out.append({"barcode": bc, "skip": "exists"})
+            continue
+        bm.locator(".anticon-plus").first.click()
+        time.sleep(1.5)
+        row = bm.locator("tr:has(.anticon-check)").first
+        ins = row.locator("input[type=text]")
+        ins.nth(0).fill(bc)
+        if isinstance(ex, dict) and ex.get("desc") and ins.count() > 1:
+            ins.nth(1).fill(ex["desc"][:20])
+        time.sleep(0.5)
+        row.locator(".anticon-check").first.click()
+        time.sleep(2)
+        msg = p.locator(".ant-message, .ant-notification").all_inner_texts()[:2]
+        out.append({"barcode": bc, "ok": bm.locator(".ant-table-tbody").first.inner_text().find(bc) >= 0, "msg": msg})
+    table = bm.locator(".ant-table-tbody").first.inner_text()[:800]
+    bm.locator(".ant-modal-close").first.click()
+    time.sleep(1.5)
+    m.get_by_role("button", name="שמור", exact=True).last.click()
+    time.sleep(3)
+    return {"rows": out, "table": table}
+
+
+def item_barcodes(c, job):
+    publish(job.get("sensor", "item_barcodes"), "done",
+            {"result": item_add_barcodes(c, job["code"], job["extra_barcodes"])})
 
 
 def item_create(c, job):
