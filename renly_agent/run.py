@@ -2224,12 +2224,13 @@ B_STAFF = "👥 מי בעבודה"
 B_COMPARE = "📊 מול שבוע שעבר"
 B_LOW = "⚠️ חסר במלאי"
 B_ALERTS = "🔔 ההתראות שלי"
+B_GLASS = "🛡️ מגן מסך תואם"
 B_ASK = "🤖 שאל את Claude"
 B_TEAM = "👥 דיווחי צוות"
 B_INVOICE = "🧾 שחזור חשבונית"
 B_ORDER = "➕ הוסף להזמנה"
 MENU_KEYBOARD = {"keyboard": [[B_SALES, B_RETURNS], [B_COST, B_STOCK], [B_DEVICES, B_LAB],
-                              [B_GENERAL, B_STAFF], [B_COMPARE, B_LOW], [B_TEAM, B_ASK], [B_INVOICE, B_ORDER], [B_ALERTS]],
+                              [B_GENERAL, B_STAFF], [B_COMPARE, B_LOW], [B_TEAM, B_ASK], [B_INVOICE, B_ORDER], [B_GLASS, B_ALERTS]],
                  "resize_keyboard": True, "is_persistent": True}
 
 ALERTS_TEXT = """🔔 ההתראות שלך — הבוט בודק את הקופה כל 20 דקות בשעות הפתיחה, ושולח הודעה רק כשקורה אחד מאלה:
@@ -3012,7 +3013,7 @@ T_HINT = {T_MISSING: "📦 כתוב את שם המוצר, או צלם אותו /
           T_DEFECT: "⚠️ איזה מוצר, מה הבעיה, ומאיזה ספק אם ידוע. אפשר לצלם.",
           T_NOTE: "📝 כתוב לרן כל דבר — הערה, בקשה, משהו שקרה. אפשר גם לצלם או להקליט."}
 T_STAFF = ["אביחי", "רן"]
-TEAM_KB = {"keyboard": [[T_MISSING, T_ASKED], [T_WAITING, T_DEFECT], [T_NOTE, T_INVOICE]], "resize_keyboard": True, "is_persistent": True}
+TEAM_KB = {"keyboard": [[T_MISSING, T_ASKED], [T_WAITING, T_DEFECT], [T_NOTE, T_INVOICE], ["🛡️ מגן מסך תואם"]], "resize_keyboard": True, "is_persistent": True}
 
 
 def team_tok():
@@ -3268,6 +3269,16 @@ def team_save(kind, who, text, photo=None):
         tg_send(msg)
 
 
+def team_allowed(chat, st=None):
+    st = st or team_state()
+    return str(chat) == str(st.get("chat_id")) or str(chat) in (st.get("members") or {})
+
+
+def team_member_name(chat, st=None):
+    st = st or team_state()
+    return ((st.get("members") or {}).get(str(chat)) or {}).get("name")
+
+
 def team_loop():
     """Long-poll the employee bot. Only the approved shop chat is served."""
     flow = {}   # chat -> {"kind":..., "who":...}
@@ -3296,27 +3307,40 @@ def team_loop():
                 chat = str(cq.get("message", {}).get("chat", {}).get("id"))
                 team_api("answerCallbackQuery", callback_query_id=cq["id"])
                 d = cq.get("data", "")
-                if chat == str(st.get("chat_id")) and d.startswith("who:") and chat in flow:
+                if team_allowed(chat, st) and d.startswith("who:") and chat in flow:
                     flow[chat]["who"] = d[4:]
                     team_send(chat, T_HINT[flow[chat]["kind"]], kb=None)
                 continue
             m = u.get("message") or {}
             chat = str(m.get("chat", {}).get("id"))
             text = (m.get("text") or m.get("caption") or "").strip()
-            if chat != str(st.get("chat_id")):
-                if text.startswith("/start") and not st.get("chat_id"):
-                    team_state({"pending": chat})
-                    name = " ".join(x for x in [m.get("from", {}).get("first_name"), m.get("from", {}).get("last_name")] if x)
-                    tg_send(f"🔐 בקשת חיבור לבוט \"צוות רנלי\" מ: {name or 'לא ידוע'}.\nזה הטלפון של החנות?",
+            if not team_allowed(chat, st):
+                if text.startswith("/start"):
+                    name = " ".join(x for x in [m.get("from", {}).get("first_name"), m.get("from", {}).get("last_name")] if x) or "לא ידוע"
+                    reqs = dict(st.get("requests") or {})
+                    reqs[chat] = name
+                    team_state({"requests": reqs, "pending": chat})
+                    q = "זה הטלפון של החנות?" if not st.get("chat_id") else "לחבר אותו לבוט הצוות בטלפון האישי?"
+                    tg_send(f"🔐 בקשת חיבור לבוט \"צוות רנלי\" מ: {name}.\n{q}",
                             inline={"inline_keyboard": [[{"text": "✅ כן, לאשר", "callback_data": f"team:ok:{chat}"},
-                                                         {"text": "❌ לא", "callback_data": "team:no"}]]})
+                                                         {"text": "❌ לא", "callback_data": f"team:no:{chat}"}]]})
                     team_send(chat, "⏳ הבקשה נשלחה לרן לאישור.", kb=None)
-                elif text.startswith("/start"):
-                    team_send(chat, "הבוט הזה פועל רק מהטלפון של רנלי.", kb=None)
                 continue
             if INV_RE.match(text) and INV_RE.sub("", text).strip():
                 team_send(chat, "🔍 מחפש חשבונית בקופה…")
                 jobs.put({"job": "bot", "cmd": "invoice", "q": INV_RE.sub("", text).strip(), "to": "team", "chat": chat})
+                continue
+            if text == B_GLASS:
+                flow[chat] = {"kind": "glass"}
+                team_send(chat, GLASS_HELP)
+                continue
+            if (GLASS_Q_RE.match(text) and not (flow.get(chat) or {}).get("who")) or ((flow.get(chat) or {}).get("kind") == "glass" and text and text not in T_KINDS and text != T_INVOICE):
+                flow.pop(chat, None)
+                try:
+                    team_send(chat, glass_lookup(GLASS_Q_RE.match(text).group(1) if GLASS_Q_RE.match(text) else text))
+                except Exception as e:
+                    log(f"glass lookup: {e}")
+                    team_send(chat, "😕 לא הצלחתי לקרוא את טבלת המגנים כרגע. נסה שוב בעוד דקה.")
                 continue
             if text == T_INVOICE:
                 flow[chat] = {"kind": "inv"}
@@ -3354,6 +3378,95 @@ def team_loop():
             team_save(f["kind"], f["who"], text, photo)
             flow.pop(chat, None)
             team_send(chat, "✅ נרשם, תודה!" + (f"\n„{text}”" if text else ""))
+
+
+# ---------------------------------------------------------------- compatible screen protector lookup (both bots)
+GLASS_GROUP_TAB = "מגני מסך לפי קבוצה"
+GLASS_Q_RE = re.compile(r"^\s*(?:מגן\s*מסך\s*תואם|מגן\s*תואם|מגן\s*מסך|מגן|זכוכית\s*תואמת|זכוכית|תואם)\s+(.+)$")
+GLASS_HELP = "🛡️ כתוב דגם — למשל A34, S24, 15 פרו, Redmi Note 13 — ואראה איזה מגן מתאים ואילו דגמים חולקים אותו."
+_glass_cache = {"t": 0, "rows": []}
+_HE = [("אייפון", "iphone"), ("איפון", "iphone"), ("פרו", "pro"), ("מקס", "max"), ("פלוס", "plus"), ("סמסונג", "samsung"),
+       ("גלקסי", ""), ("galaxy", ""), ("שיאומי", "xiaomi"), ("רדמי", "redmi"), ("נוט", "note"), ("פוקו", "poco"),
+       ("אולטרה", "ultra"), ("מיני", "mini"), ("אייר", "air"), ("טאב", "tab"), ("אייפד", "ipad"), ("איפד", "ipad"), ("+", " plus")]
+_BRANDS = {"iphone", "samsung", "xiaomi", "galaxy"}
+
+
+def _gnorm(t):
+    t = (t or "").lower()
+    for a, b in _HE:
+        t = t.replace(a, " " + b + " ")
+    t = re.sub(r"[^a-z0-9\. ]", " ", t)
+    t = re.sub(r"\b(\d+)\s*g\b", r"\1g", t)
+    w = [x for x in t.split() if x not in _BRANDS]
+    return " ".join(w)
+
+
+def _expand(model):
+    """'Samsung A05s/A06' -> ['samsung a05s','samsung a06']; keeps the series prefix."""
+    parts = [p.strip() for p in model.split("/")]
+    first = parts[0].split()
+    pre = []
+    for tok in first:
+        if re.search(r"\d", tok) or re.match(r"^(X|XR|XS|SE)$", tok):
+            break
+        pre.append(tok)
+    out = [parts[0]]
+    for p in parts[1:]:
+        tok0 = p.split()[0].lower() if p.split() else ""
+        if tok0 in ("redmi", "poco", "note", "tab", "ipad", "pro", "max", "plus", "fe", "lite", "ultra") and tok0 not in ("pro", "max", "plus", "fe", "lite", "ultra"):
+            out.append((first[0] + " " + p) if first else p)
+        else:
+            out.append(" ".join(pre + [p]))
+    return out
+
+
+def glass_rows():
+    if time.time() - _glass_cache["t"] < 600 and _glass_cache["rows"]:
+        return _glass_cache["rows"]
+    H = {"Authorization": f"Bearer {google_token()}"}
+    vals = sheets_get(H, THRESH_SHEET, f"'{GLASS_GROUP_TAB}'!A2:J400")
+    rows = []
+    for r in vals:
+        r = r + [""] * (10 - len(r))
+        if not r[1]:
+            continue
+        models = []
+        for m in r[2].split("|"):
+            models += _expand(m.strip())
+        models = list(dict.fromkeys(models))
+        cores = {_gnorm(m) for m in models}
+        cores |= {re.sub(r"^redmi (?=note)", "", c) for c in cores}
+        rows.append({"type": r[0], "group": r[1], "models": models, "cores": cores,
+                     "stock": r[4], "note": r[9]})
+    _glass_cache.update(t=time.time(), rows=rows)
+    return rows
+
+
+def glass_lookup(q):
+    core = _gnorm(q)
+    if not core:
+        return GLASS_HELP
+    rows = glass_rows()
+    hits = [r for r in rows if core in r["cores"]]
+    if not hits:
+        near = sorted({m for r in rows for m in r["models"] if core in _gnorm(m) or _gnorm(m).startswith(core)})[:12]
+        msg = f"😕 לא מצאתי מגן לדגם „{q}”."
+        if near:
+            msg += "\nאולי התכוונת ל:\n" + "\n".join("• " + n for n in near)
+        return msg
+    lines = [f"🛡️ מגן מסך ל-{q.strip()}:"]
+    order = {"זכוכית רגילה (מארז 10)": 0, "זכוכית מלאה": 1, "זכוכית מלאה פרטיות": 2, "טאבלט": 3, "זכוכית UV": 4}
+    for r in sorted(hits, key=lambda r: order.get(r["type"], 9)):
+        others = [m for m in r["models"] if _gnorm(m) != core]
+        t = {"זכוכית רגילה (מארז 10)": "זכוכית רגילה", "טאבלט": "זכוכית לטאבלט"}.get(r["type"], r["type"])
+        line = f"\n▪️ {t}: {r['group']}"
+        line += ("\n   מתאים גם ל: " + ", ".join(others)) if others else "\n   מגן ייעודי — לא חולק עם דגם אחר"
+        if "🟡" in r["note"]:
+            line += "\n   🟡 התאמה עוד לא אומתה — לבדוק על המכשיר לפני ההדבקה"
+        if "⚠️" in r["note"]:
+            line += "\n   ⚠️ " + r["note"].split("⚠️", 1)[1].strip()
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def msg_team(days=7):
@@ -4479,7 +4592,7 @@ def tg_menu():
     tg_send("📋 התפריט של רנלי — לחץ על כפתור.\nכדי לחפש מוצר אפשר גם פשוט לכתוב את השם או הברקוד.", keyboard=True)
 
 
-ALL_BUTTONS = {B_SALES, B_RETURNS, B_COST, B_STOCK, B_DEVICES, B_LAB, B_GENERAL, B_STAFF, B_COMPARE, B_LOW, B_ALERTS, B_ASK, B_TEAM, B_INVOICE, B_ORDER}
+ALL_BUTTONS = {B_SALES, B_RETURNS, B_COST, B_STOCK, B_DEVICES, B_LAB, B_GENERAL, B_STAFF, B_COMPARE, B_LOW, B_ALERTS, B_ASK, B_TEAM, B_INVOICE, B_ORDER, B_GLASS}
 INV_RE = re.compile(r"^\s*(?:שחזור|חשבונית)\s*[:\-]?\s*")
 ORDER_RE = re.compile(r"^\s*(?:תוסיף|הוסף|תכניס|להוסיף)\s+(?:לרשימת\s+ה?הזמנות|לרשימה|להזמנה|להזמנות)\s*[:,\-.]?\s*")
 
@@ -4527,14 +4640,42 @@ def bot_loop():
                 elif str(cq.get("from", {}).get("id")) == str(conf.get("chat_id")) and \
                         str(cq.get("data", "")).startswith("team:"):
                     tg_api("answerCallbackQuery", callback_query_id=cq["id"])
+                    tst = team_state()
                     if cq["data"].startswith("team:ok:"):
                         tc = cq["data"][8:]
-                        team_state({"chat_id": tc, "pending": None})
-                        team_send(tc, "✅ מחובר! זה הבוט של צוות רנלי — בחר כפתור.")
-                        tg_send("✅ הטלפון של החנות חובר לבוט צוות רנלי.")
+                        reqs = dict(tst.get("requests") or {})
+                        name = reqs.pop(tc, "עובד")
+                        if not tst.get("chat_id"):
+                            team_state({"chat_id": tc, "pending": None, "requests": reqs})
+                            team_send(tc, "✅ מחובר! זה הבוט של צוות רנלי — בחר כפתור.")
+                            tg_send("✅ הטלפון של החנות חובר לבוט צוות רנלי.")
+                        elif team_allowed(tc, tst):
+                            tg_send("ℹ️ הוא כבר מחובר.")
+                        else:
+                            mem = dict(tst.get("members") or {})
+                            mem[tc] = {"name": name, "added": now().strftime("%d.%m.%Y")}
+                            team_state({"members": mem, "pending": None, "requests": reqs})
+                            team_send(tc, f"✅ {name}, מחובר! זה הבוט של צוות רנלי — בחר כפתור.")
+                            tg_send(f"✅ {name} חובר לבוט הצוות בטלפון האישי.\nלהסרה: כתוב „עובדים בבוט”.")
                     else:
-                        team_state({"pending": None})
+                        tc = cq["data"][8:] if cq["data"].startswith("team:no:") else ""
+                        reqs = dict(tst.get("requests") or {})
+                        reqs.pop(tc, None)
+                        team_state({"pending": None, "requests": reqs})
+                        if tc:
+                            team_send(tc, "❌ הבקשה לא אושרה.", kb=None)
                         tg_send("❌ הבקשה נדחתה.")
+                elif str(cq.get("from", {}).get("id")) == str(conf.get("chat_id")) and \
+                        str(cq.get("data", "")).startswith("tmrm:"):
+                    tc = cq["data"][5:]
+                    tst = team_state()
+                    mem = dict(tst.get("members") or {})
+                    gone = mem.pop(tc, None)
+                    team_state({"members": mem})
+                    tg_api("answerCallbackQuery", callback_query_id=cq["id"], text="הוסר")
+                    if gone:
+                        team_send(tc, "🔒 החיבור שלך לבוט צוות רנלי הוסר.", kb=None)
+                        tg_send(f"🔒 {gone.get('name')} הוסר מבוט הצוות. מעכשיו הבוט לא יענה לו.")
                 elif str(cq.get("from", {}).get("id")) == str(conf.get("chat_id")) and \
                         re.match(r"^(osel|oq|osup|ocan|tord):", str(cq.get("data", ""))):
                     try:
@@ -4611,6 +4752,24 @@ def bot_loop():
                 else:
                     tg_send(f"🔍 מחפש בקופה ובודק את רשימת ההזמנות{busy}…")
                     jobs.put({"job": "bot", "cmd": "order", "q": q})
+            elif re.match(r"^\s*(עובדים בבוט|מי מחובר לבוט|ניהול עובדים בבוט)\s*$", text):
+                tst = team_state()
+                mem = tst.get("members") or {}
+                lines = ["👥 מחוברים לבוט צוות רנלי:", "• 📱 הטלפון של החנות" + (" ✅" if tst.get("chat_id") else " — לא מחובר")]
+                lines += [f"• {v.get('name')} (מ-{v.get('added')})" for v in mem.values()]
+                lines.append("\nלחיבור עובד חדש: שיחפש בטלגרם את הבוט „צוות רנלי” וילחץ Start — תקבל כאן בקשה לאישור.")
+                kb = [[{"text": f"❌ הסר את {v.get('name')}", "callback_data": f"tmrm:{k}"}] for k, v in mem.items()]
+                tg_send("\n".join(lines), inline={"inline_keyboard": kb} if kb else None)
+            elif text == B_GLASS:
+                pending = "glass"
+                tg_send(GLASS_HELP)
+            elif (pending == "glass" and text not in ALL_BUTTONS) or GLASS_Q_RE.match(text):
+                pending = None
+                try:
+                    tg_send(glass_lookup(GLASS_Q_RE.match(text).group(1) if GLASS_Q_RE.match(text) else text), keyboard=True)
+                except Exception as e:
+                    log(f"glass lookup: {e}")
+                    tg_send("😕 לא הצלחתי לקרוא את טבלת המגנים כרגע.", keyboard=True)
             elif text == B_INVOICE:
                 pending = "inv"
                 tg_send(INV_HELP)
