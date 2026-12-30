@@ -604,6 +604,8 @@ def do_job(job):
                 bot_job(c, job)
             elif name == "serials":
                 serials_check(c, job)
+            elif name == "tm_draft":
+                tm_draft(c, job)
             elif name == "invoice":
                 texts, missing = open_invoice_pdfs(c, job.get("docs", []))
                 publish(job.get("sensor", "invoice"), f"{len(texts)} found",
@@ -2014,6 +2016,134 @@ def open_invoice_pdfs(c, docs, max_pages=12):
         nxt.first.click()
         time.sleep(2.5)
     return got, need
+
+
+# ---------------------------------------------------------------- purchase delivery-note drafts
+def _dlg(p, title):
+    return p.locator(".ant-modal-wrap:visible .ant-modal", has_text=title).last
+
+
+def _wait_veil(p, secs=30):
+    end = time.time() + secs
+    while time.time() < end:
+        if p.locator(".ant-modal-wrap:visible", has_text="נא המתן").count() == 0 and \
+           p.get_by_text("טוען נתונים").count() == 0:
+            return
+        time.sleep(0.5)
+
+
+def _pick_in_lookup(p, title, code):
+    """A 'בחר ...' lookup dialog may open after typing a code: pick the row whose first cell is the code."""
+    time.sleep(1.5)
+    d = p.locator(".ant-modal-wrap:visible .ant-modal", has_text=title)
+    if d.count() == 0:
+        return False
+    d = d.last
+    row = d.locator("tbody tr").filter(has=p.locator("td:first-child", has_text=re.compile(rf"^\s*{re.escape(str(code))}\s*$")))
+    if row.count() == 0:
+        row = d.locator("tbody tr")
+    row.first.get_by_role("button", name="בחר", exact=True).click()
+    time.sleep(1.2)
+    return True
+
+
+def tm_draft(c, job):
+    """Fill a purchase delivery note (ת.מ. רכש) as a DRAFT only. Never presses the dialog's
+    create/print buttons; the window is closed with X, so it stays under 'טיוטות מסמכים'.
+    job: {supplier: code, supplier_doc: str, employee: '1809', lines: [{code, qty, price?}],
+          delete_draft: optional draft number to delete AFTER the new one is verified}"""
+    p = c.page
+    c.home()
+    c.menu("מסמכים")
+    _wait_veil(p)
+    before = set(re.findall(r"ת\.מ\. רכש (\d+)", c.page_text()))
+    p.get_by_role("button", name="ת.מ. רכש", exact=True).first.click()
+    time.sleep(0.8)
+    p.get_by_role("button", name="צור מסמך", exact=True).first.click()   # page button: opens the draft window
+    time.sleep(2)
+    _wait_veil(p)
+    d = _dlg(p, "מסמך: ת.מ. רכש")
+    emp = str(job.get("employee") or "1809")
+    f = d.get_by_placeholder("קוד עובד").first
+    f.fill(emp)
+    f.press("Enter")
+    _pick_in_lookup(p, "בחר עובד", emp)
+    sup = str(job["supplier"])
+    f = d.get_by_placeholder("קוד ספק").first
+    f.fill(sup)
+    f.press("Enter")
+    _pick_in_lookup(p, "בחר ספק", sup)
+    _wait_veil(p)
+    head = d.inner_text()
+    if not re.search(rf"(^|\n)\s*{re.escape(sup)} - ", head):
+        raise RuntimeError(f"supplier {sup} was not set")
+    if job.get("supplier_doc"):
+        d.locator("xpath=.//*[contains(normalize-space(text()),'מספר תעודת ספק')]/following::input[1]").first.fill(str(job["supplier_doc"]))
+        time.sleep(0.5)
+    d.get_by_role("tab", name="פריטים").click()
+    time.sleep(1.5)
+    added = []
+    for ln in job.get("lines", []):
+        row = d.locator(".ant-table-tbody tr").first
+        cells = row.locator("td")
+        code_in = cells.nth(1).locator("input").first
+        code_in.fill(str(ln["code"]))
+        cells.nth(1).locator(".anticon-search").first.click()
+        time.sleep(2)
+        _wait_veil(p)
+        _pick_in_lookup(p, "בחר פריט", ln["code"])
+        row = d.locator(".ant-table-tbody tr").first
+        cells = row.locator("td")
+        desc = cells.nth(2).locator("input").first.input_value()
+        if not desc.strip():
+            raise RuntimeError(f"item {ln['code']} not found in the register")
+        q = cells.nth(5).locator("input").first
+        q.click(); q.press("Control+a"); q.type(str(ln["qty"]), delay=30)
+        if ln.get("price") is not None:
+            pr = cells.nth(7).locator("input").first
+            pr.click(); pr.press("Control+a"); pr.type(str(ln["price"]), delay=30)
+        time.sleep(0.5)
+        row.get_by_role("button", name="שמור", exact=True).click()   # saves the LINE into the draft
+        time.sleep(2)
+        _wait_veil(p)
+        added.append({"code": str(ln["code"]), "desc": desc, "qty": ln["qty"]})
+    txt = d.inner_text()
+    m = re.search(r"רשומות:\s*(\d+)", txt)
+    recs = int(m.group(1)) if m else None
+    tot = re.findall(r"[\d,]+\.\d\d", txt.split("פרטי רווח")[0]) if "פרטי רווח" in txt else []
+    d.locator(".ant-modal-close").first.click()                          # X = keep as draft
+    time.sleep(2)
+    _wait_veil(p)
+    page = c.page_text()
+    after = re.findall(r"ת\.מ\. רכש (\d+)", page)
+    new = [n for n in after if n not in before]
+    num = new[0] if new else None
+    line_count = None
+    if num:
+        mm = re.search(rf"ת\.מ\. רכש {num}\s*\n?(.*?)\((\d+) שורות\)", page, re.S)
+        line_count = int(mm.group(2)) if mm else None
+    deleted = None
+    if job.get("delete_draft") and num and recs == len(added):
+        old = str(job["delete_draft"])
+        item = p.locator("div", has_text=f"ת.מ. רכש {old}").filter(has=p.locator(".anticon-delete")).last
+        if item.count():
+            item.locator(".anticon-delete").last.click()
+            time.sleep(1)
+            pop = p.locator(".ant-popover:visible, .ant-modal-wrap:visible .ant-modal-confirm")
+            if pop.count():
+                pop.last.get_by_role("button").filter(has_text=re.compile("כן|אישור|OK|מחק")).first.click()
+                time.sleep(2)
+            deleted = old not in re.findall(r"ת\.מ\. רכש (\d+)", c.page_text())
+    res = {"draft": num, "lines": added, "records": recs, "list_lines": line_count,
+           "totals": tot[:4], "deleted_old": deleted}
+    log(f"tm_draft: {json.dumps(res, ensure_ascii=False)}")
+    publish(job.get("sensor", "tm_draft"), num or "error", res)
+    if job.get("notify", True):
+        ok = num and recs == len(added)
+        lines = "\n".join(f"• קוד {a['code']} ({a['desc']}) × {a['qty']}" for a in added)
+        tg_send((f"📦 טיוטת ת.מ. רכש {num} מוכנה בקופה — מחכה לאישור שלך\n" if ok else
+                 f"⚠️ טיוטת ת.מ. רכש לא אומתה במלואה ({recs} שורות מתוך {len(added)})\n") + lines)
+    return res
 
 
 def serials_check(c, job):
