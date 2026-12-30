@@ -2451,7 +2451,8 @@ def item_create_one(c, it, dry=False):
     sr.locator(".anticon-edit").first.click()
     time.sleep(1)
     dbg["sup_row_edit"] = _row_html(sr)
-    ins = sr.locator("input:not([type=checkbox])")
+    publish("item_dbg", "sup", {"dbg": dbg})
+    ins = sr.locator("input:not([type=checkbox]):not([disabled])")
     dbg["sup_inputs"] = ins.count()
     if ins.count():
         s0 = ins.first
