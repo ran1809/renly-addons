@@ -2504,19 +2504,36 @@ def _item_tag(p, m, tag):
     time.sleep(2)
     tm = p.locator(".ant-modal-wrap:visible .ant-modal", has_text="בחירת תגיות").last
     si = tm.locator("input[type=text]").first
-    si.fill(tag["name"])
-    si.press("Enter")
-    time.sleep(2)
-    row = tm.locator(".ant-table-tbody tr").filter(has_text=str(tag["code"])).first
-    ok = False
-    if row.count():
+
+    def _set(name, code, want):
+        si.fill(name)
+        si.press("Enter")
+        time.sleep(2)
+        row = tm.locator(".ant-table-tbody tr").filter(has_text=str(code)).first
+        if not row.count():
+            return None
         cb = row.locator("input[type=checkbox]").first
-        cb.check(force=True)
-        time.sleep(0.5)
-        ok = cb.is_checked()
+        if cb.is_checked() != want:
+            cb.click(force=True)
+            time.sleep(0.6)
+        return cb.is_checked()
+    ok = _set(tag["name"], tag["code"], True)
+    gen = _set("כללי", "2000000000", False) if tag.get("drop_general", True) else None
     tm.get_by_role("button", name="סגור").first.click()
     time.sleep(1.5)
-    return {"ok": ok, "field": m.locator("textarea").first.input_value()}
+    dflt = None
+    try:
+        ds = m.locator("xpath=.//*[normalize-space(text())='תגית ברירת מחדל']/following::div[contains(@class,'ant-select-selection')][1]").first
+        ds.click()
+        time.sleep(1)
+        opt = p.locator(".ant-select-dropdown:visible li").filter(has_text=tag["name"])
+        if opt.count():
+            opt.first.click()
+            time.sleep(0.8)
+        dflt = ds.inner_text()
+    except Exception as e:
+        dflt = "ERR " + str(e)[:120]
+    return {"ok": ok, "general_on": gen, "default": dflt, "field": m.locator("textarea").first.input_value()}
 
 
 def _open_item(c, code):
