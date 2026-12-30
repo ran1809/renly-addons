@@ -2440,7 +2440,7 @@ def item_create_one(c, it, dry=False):
         time.sleep(1)
     m.locator("#mName-input").fill(it["name"])
     time.sleep(0.5)
-    m.locator("#mShortName-input").fill(it["name"][:40])
+    m.locator("#mShortName-input").fill(it.get("short") or it["name"][:20])
     dbg["checks"] = {k: _check_box(m, k, True) for k in ("פעיל", "למכירה", "מנוהל מלאי")}
     if it.get("tag"):
         dbg["tag"] = _item_tag(p, m, it["tag"])
@@ -2493,8 +2493,15 @@ def item_create_one(c, it, dry=False):
     m.get_by_role("button", name="שמור", exact=True).last.click()   # saves the item (Ran asked to open it)
     time.sleep(3)
     dbg["after_save"] = p.locator(".ant-message, .ant-notification, .ant-modal-confirm").all_inner_texts()[:3]
+    dbg["modal_open"] = m.is_visible()
+    if dbg["modal_open"]:
+        dbg["modal_text"] = m.inner_text()[-600:]
+        return {"code": code, "saved": False, "dbg": dbg}
     if it.get("extra_barcodes"):
-        dbg["extra"] = item_add_barcodes(c, code, it["extra_barcodes"])
+        try:
+            dbg["extra"] = item_add_barcodes(c, code, it["extra_barcodes"])
+        except Exception as e:
+            dbg["extra"] = "ERR " + str(e)[:200]
     return {"code": code, "saved": True, "dbg": dbg}
 
 
