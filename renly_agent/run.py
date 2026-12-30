@@ -2081,10 +2081,16 @@ def tm_draft(c, job):
         d.locator("xpath=.//*[contains(normalize-space(text()),'מספר תעודת ספק')]/following::input[1]").first.fill(str(job["supplier_doc"]))
         time.sleep(0.5)
     d.get_by_role("tab", name="פריטים").click()
-    time.sleep(1.5)
+    time.sleep(2)
+    _wait_veil(p)
+    try:
+        d.locator("tr:has(td input)").first.wait_for(timeout=20000)
+    except Exception:
+        publish("tm_draft_debug", "no row", {"html": d.inner_html()[:20000]})
+        raise
     added = []
     for ln in job.get("lines", []):
-        row = d.locator(".ant-table-tbody tr").first
+        row = d.locator("tr:has(td input)").first
         cells = row.locator("td")
         code_in = cells.nth(1).locator("input").first
         code_in.fill(str(ln["code"]))
@@ -2092,7 +2098,7 @@ def tm_draft(c, job):
         time.sleep(2)
         _wait_veil(p)
         _pick_in_lookup(p, "בחר פריט", ln["code"])
-        row = d.locator(".ant-table-tbody tr").first
+        row = d.locator("tr:has(td input)").first
         cells = row.locator("td")
         desc = cells.nth(2).locator("input").first.input_value()
         if not desc.strip():
@@ -2122,9 +2128,11 @@ def tm_draft(c, job):
     if num:
         mm = re.search(rf"ת\.מ\. רכש {num}\s*\n?(.*?)\((\d+) שורות\)", page, re.S)
         line_count = int(mm.group(2)) if mm else None
-    deleted = None
-    if job.get("delete_draft") and num and recs == len(added):
-        old = str(job["delete_draft"])
+    olds = job.get("delete_draft") or []
+    if isinstance(olds, (str, int)):
+        olds = [olds]
+    deleted = {}
+    for old in ([str(o) for o in olds] if (num and recs == len(added)) else []):
         item = p.locator("div", has_text=f"ת.מ. רכש {old}").filter(has=p.locator(".anticon-delete")).last
         if item.count():
             item.locator(".anticon-delete").last.click()
@@ -2133,7 +2141,7 @@ def tm_draft(c, job):
             if pop.count():
                 pop.last.get_by_role("button").filter(has_text=re.compile("כן|אישור|OK|מחק")).first.click()
                 time.sleep(2)
-            deleted = old not in re.findall(r"ת\.מ\. רכש (\d+)", c.page_text())
+            deleted[old] = old not in re.findall(r"ת\.מ\. רכש (\d+)", c.page_text())
     res = {"draft": num, "lines": added, "records": recs, "list_lines": line_count,
            "totals": tot[:4], "deleted_old": deleted}
     log(f"tm_draft: {json.dumps(res, ensure_ascii=False)}")
