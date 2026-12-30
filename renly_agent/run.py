@@ -446,6 +446,18 @@ def run_steps(c, steps):
             results.append(item)
         elif "text" in st:
             results.append({"text_of": st.get("text"), "text": c.page_text()})
+        elif "dump" in st:
+            results.append({"dump": c.page.evaluate("""(sel) => {
+              const root = [...document.querySelectorAll(sel)].filter(e => e.offsetParent !== null).pop() || document.body;
+              const lab = e => { let p = e; for (let i = 0; i < 6 && p; i++) { p = p.parentElement;
+                  const l = p && p.querySelector('label, .ant-form-item-label'); if (l && l.innerText.trim()) return l.innerText.trim().slice(0,40); }
+                  return ''; };
+              const prev = e => { let p = e.closest('td,div'); let t=''; for (let i=0;i<4&&p&&!t;i++){ const s=p.previousElementSibling; t=s?s.innerText.trim().slice(0,40):''; p=p.parentElement;} return t; };
+              return {
+                inputs: [...root.querySelectorAll('input,textarea')].filter(e => e.offsetParent !== null).map((e,i) => ({i, type:e.type, id:e.id, ph:e.placeholder, val:(e.type==='checkbox'||e.type==='radio')?e.checked:e.value, lab:lab(e), prev:prev(e)})),
+                buttons: [...root.querySelectorAll('button,.anticon')].filter(e => e.offsetParent !== null).map(e => (e.innerText.trim() || e.getAttribute('aria-label') || '').slice(0,40)),
+                headings: [...root.querySelectorAll('.ant-card-head-title,h3,h4,.title,legend')].map(e=>e.innerText.trim().slice(0,40)),
+              }; }""", st["dump"])})
         elif "controls" in st:
             results.append({"controls": c.controls()})
         else:
