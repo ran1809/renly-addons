@@ -446,6 +446,11 @@ def run_steps(c, steps):
             results.append(item)
         elif "text" in st:
             results.append({"text_of": st.get("text"), "text": c.page_text()})
+        elif "cssn" in st:
+            el = c.page.locator(st["cssn"]).nth(st.get("nth", 0))
+            c.check_safe(el.inner_text(timeout=5000) or "")
+            el.click()
+            time.sleep(1.5)
         elif "dump" in st:
             results.append({"dump": c.page.evaluate("""(sel) => {
               const root = [...document.querySelectorAll(sel)].filter(e => e.offsetParent !== null).pop() || document.body;
