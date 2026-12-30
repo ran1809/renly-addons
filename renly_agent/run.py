@@ -633,6 +633,8 @@ def do_job(job):
                 item_create(c, job)
             elif name == "item_barcodes":
                 item_barcodes(c, job)
+            elif name == "review_drop_devices":
+                review_drop_devices(job)
             elif name == "invoice":
                 texts, missing = open_invoice_pdfs(c, job.get("docs", []))
                 publish(job.get("sensor", "invoice"), f"{len(texts)} found",
@@ -5185,6 +5187,15 @@ def order_audit(c, job):
 CATALOG_KNOWN = "/data/catalog_known.json"
 REVIEW_TAB = "פריטים בלי החלטה"
 SKIP_ITEM_RE = re.compile(r"^(כללי|פריט הנחה|הנחה|הנחות|קוד למודול|תיקון$)")
+DEVICE_ITEM_RE = re.compile(r"iphone|\bip ?1\d|איפון|galaxy|samsung|xiaomi|שיאומי|redmi|poco|nokia|easy ?phone|pixel|honor|oppo|"
+                            r"motorola|realme|oneplus|\bipad\b|\btab\b|טאבלט|blackview|\bzte\b|alcatel|^מכשיר", re.I)
+ACCESSORY_RE = re.compile(r"כבל|מטען|שעון|מצלמ|ראש טעינה|watch|\bband\b|אוזני|מתאם|מפצל|flashdrive|buds|כיסוי|מגן|זכוכית|סוללה|מחזיק|רצועה|עט", re.I)
+
+
+def is_device_item(name):
+    """Phones/tablets: Ran keeps devices out of the desired-stock lists."""
+    n = str(name or "")
+    return bool(DEVICE_ITEM_RE.search(n)) and not ACCESSORY_RE.search(n)
 
 
 def catalog_scrape(c):
@@ -5298,7 +5309,8 @@ def catalog_review(c, job):
         log(f"catalog: rules tab read failed: {ex}")
     rows = []
     for it in cat:
-        if it["code"] in decided or (it["barcode"] and it["barcode"] in decided) or SKIP_ITEM_RE.match(it["name"]):
+        if it["code"] in decided or (it["barcode"] and it["barcode"] in decided) or SKIP_ITEM_RE.match(it["name"]) \
+                or is_device_item(it["name"]):
             continue
         q = stock.get(it["code"], stock.get(it["barcode"]))
         n = sold.get(it["code"], 0)
@@ -5315,6 +5327,22 @@ def catalog_review(c, job):
     publish("catalog_review", len(rows), {"catalog": len(cat), "sales_rows": len(sales),
                                           "sold_items": sum(1 for r in rows if r[5] != "לא נמכר")})
     log(f"catalog review: {len(rows)} items without a decision (catalog {len(cat)}, sales rows {len(sales)})")
+
+
+def review_drop_devices(job):
+    """Remove phones/tablets from the review tab (and optionally the desired-stock tab)."""
+    H = {"Authorization": f"Bearer {google_token()}"}
+    out = {}
+    tabs = [REVIEW_TAB] + (["יתרות רצויות"] if job.get("desired") else [])
+    for tab in tabs:
+        rows = sheets_get(H, THRESH_SHEET, f"'{tab}'!A1:C3000")
+        idx = [i for i, r in enumerate(rows) if i > 0 and len(r) > 2 and is_device_item(r[2])]
+        if idx and not job.get("dry"):
+            gid = _sheet_id(H, THRESH_SHEET, tab)
+            _sheets_batch(H, THRESH_SHEET, [{"deleteDimension": {"range": {"sheetId": gid, "dimension": "ROWS",
+                                             "startIndex": i, "endIndex": i + 1}}} for i in sorted(idx, reverse=True)])
+        out[tab] = [rows[i][2] for i in idx]
+    publish("review_drop_devices", sum(len(v) for v in out.values()), {"removed": out})
 
 
 def catalog_new(c, job):
@@ -5336,7 +5364,7 @@ def catalog_new(c, job):
     except Exception as ex:
         log(f"catalog: rules tab read failed: {ex}")
     new = [it for it in cat if it["code"] not in known and it["code"] not in decided
-           and not SKIP_ITEM_RE.match(it["name"])]
+           and not SKIP_ITEM_RE.match(it["name"]) and not is_device_item(it["name"])]
     if new:
         review_tab_ready(H)
         sheets_append(H, THRESH_SHEET, f"'{REVIEW_TAB}'!A:I",
