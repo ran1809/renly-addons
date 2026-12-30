@@ -629,6 +629,8 @@ def do_job(job):
                 tm_draft(c, job)
             elif name == "draft_delete":
                 draft_delete(c, job)
+            elif name == "item_create":
+                item_create(c, job)
             elif name == "invoice":
                 texts, missing = open_invoice_pdfs(c, job.get("docs", []))
                 publish(job.get("sensor", "invoice"), f"{len(texts)} found",
@@ -2380,6 +2382,111 @@ def woo_job(job):
             lines.append(f"בסל עכשיו: {out['cart']['count']} שורות, ₪{out['cart']['total']:.2f} (כולל מע\"מ)")
         tg_send("\n".join(lines))
     return out
+
+
+# ---------------------------------------------------------------- item creation (only on Ran's explicit request)
+def _row_html(row):
+    try:
+        return re.sub(r"<svg.*?</svg>", "", row.inner_html())[:3000]
+    except Exception:
+        return ""
+
+
+def _check_box(m, label, want=True):
+    lab = m.locator("label.ant-checkbox-wrapper").filter(has_text=re.compile(rf"^\s*{label}\s*$"))
+    if lab.count() == 0:
+        return None
+    cls = lab.first.get_attribute("class") or ""
+    if ("ant-checkbox-wrapper-checked" in cls) != want:
+        lab.first.click()
+        time.sleep(0.4)
+    return "ant-checkbox-wrapper-checked" in (lab.first.get_attribute("class") or "")
+
+
+def _row_save(row):
+    for sel in (".anticon-save", ".anticon-check", ".anticon-check-circle"):
+        if row.locator(sel).count():
+            row.locator(sel).first.click()
+            time.sleep(1)
+            return sel
+    return None
+
+
+def item_create_one(c, it, dry=False):
+    p = c.page
+    dbg = {}
+    c.home()
+    c.menu("פריטים")
+    time.sleep(1)
+    p.locator("main button:has(.anticon-plus)").first.click()
+    time.sleep(2.5)
+    m = p.locator(".ant-modal-wrap:visible .ant-modal", has_text="יצירת/עריכת פריט").last
+    code = str(it["code"])
+    f = m.locator("#focus-input")
+    f.fill(code)
+    f.press("Enter")
+    time.sleep(2)
+    if it.get("barcode") and it["barcode"] != code:
+        b = m.locator("#mBarCode-input")
+        b.fill(str(it["barcode"]))
+        b.press("Enter")
+        time.sleep(1)
+    m.locator("#mName-input").fill(it["name"])
+    time.sleep(0.5)
+    m.locator("#mShortName-input").fill(it["name"][:40])
+    dbg["checks"] = {k: _check_box(m, k, True) for k in ("פעיל", "למכירה", "מנוהל מלאי")}
+    if it.get("extra_barcodes"):
+        dbg["checks"]["ריבוי ברקודים"] = _check_box(m, "ריבוי ברקודים", True)
+    # consumer price list row
+    pr = m.locator(".ant-table-tbody tr").filter(has_text="מחירון צרכן").first
+    pr.locator(".anticon-edit").first.click()
+    time.sleep(1)
+    pi = pr.locator("input.ant-input-number-input").first
+    pi.click(); pi.press("Control+a"); pi.type(str(it["price"]), delay=30)
+    time.sleep(0.5)
+    dbg["price_row"] = _row_html(pr)
+    dbg["price_save"] = _row_save(pr)
+    # supplier cost row
+    sr = m.locator(".ant-table-tbody tr").filter(has_text="שקל ישראלי").first
+    sr.locator(".anticon-edit").first.click()
+    time.sleep(1)
+    dbg["sup_row_edit"] = _row_html(sr)
+    ins = sr.locator("input:not([type=checkbox])")
+    dbg["sup_inputs"] = ins.count()
+    if ins.count():
+        s0 = ins.first
+        s0.click(); s0.press("Control+a"); s0.type(str(it["supplier"]), delay=30); s0.press("Enter")
+        time.sleep(1.5)
+        _pick_in_lookup(p, "בחר ספק", it["supplier"])
+    ci = sr.locator("input.ant-input-number-input").first
+    if ci.count():
+        ci.click(); ci.press("Control+a"); ci.type(str(it["cost"]), delay=30)
+    time.sleep(0.5)
+    dbg["sup_row"] = _row_html(sr)
+    dbg["sup_save"] = _row_save(sr)
+    dbg["form_text"] = m.inner_text()[-1500:]
+    dbg["values"] = m.evaluate("(e) => [...e.querySelectorAll('input')].filter(x=>x.offsetParent!==null && x.type!=='checkbox' && x.type!=='radio').map(x=>x.id+'='+x.value)")
+    if dry:
+        m.locator(".ant-modal-close").first.click()
+        time.sleep(1)
+        return {"code": code, "dry": True, "dbg": dbg}
+    m.get_by_role("button", name="שמור", exact=True).last.click()   # saves the item (Ran asked to open it)
+    time.sleep(3)
+    dbg["after_save"] = p.locator(".ant-message, .ant-notification, .ant-modal-confirm").all_inner_texts()[:3]
+    return {"code": code, "saved": True, "dbg": dbg}
+
+
+def item_create(c, job):
+    out = []
+    for it in job.get("items", []):
+        try:
+            out.append(item_create_one(c, it, bool(job.get("dry"))))
+        except Exception as e:
+            log(traceback.format_exc())
+            out.append({"code": it.get("code"), "error": str(e)[:300]})
+            if job.get("stop_on_error", True):
+                break
+    publish(job.get("sensor", "item_create"), "done", {"results": out})
 
 
 def serials_check(c, job):
