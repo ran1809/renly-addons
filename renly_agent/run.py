@@ -3307,6 +3307,15 @@ def team_loop():
                 chat = str(cq.get("message", {}).get("chat", {}).get("id"))
                 team_api("answerCallbackQuery", callback_query_id=cq["id"])
                 d = cq.get("data", "")
+                if team_allowed(chat, st) and d.startswith("gv:"):
+                    try:
+                        toast, alert = glass_verify_cb(d, team_member_name(chat, st) or "צוות")
+                    except Exception as e:
+                        log(f"gv: {e}"); toast, alert = "שגיאה", None
+                    team_send(chat, f"🛡️ {toast} — תודה! לא נשאל שוב על הדגם הזה.")
+                    if alert:
+                        tg_send(alert)
+                    continue
                 if team_allowed(chat, st) and d.startswith("who:") and chat in flow:
                     flow[chat]["who"] = d[4:]
                     team_send(chat, T_HINT[flow[chat]["kind"]], kb=None)
@@ -3337,7 +3346,11 @@ def team_loop():
             if (GLASS_Q_RE.match(text) and not (flow.get(chat) or {}).get("who")) or ((flow.get(chat) or {}).get("kind") == "glass" and text and text not in T_KINDS and text != T_INVOICE):
                 flow.pop(chat, None)
                 try:
-                    team_send(chat, glass_lookup(GLASS_Q_RE.match(text).group(1) if GLASS_Q_RE.match(text) else text))
+                    gl = glass_lookup(GLASS_Q_RE.match(text).group(1) if GLASS_Q_RE.match(text) else text)
+                    if isinstance(gl, tuple):
+                        team_send(chat, gl[0], inline=gl[1])
+                    else:
+                        team_send(chat, gl)
                 except Exception as e:
                     log(f"glass lookup: {e}")
                     team_send(chat, "😕 לא הצלחתי לקרוא את טבלת המגנים כרגע. נסה שוב בעוד דקה.")
@@ -3455,18 +3468,91 @@ def glass_lookup(q):
             msg += "\nאולי התכוונת ל:\n" + "\n".join("• " + n for n in near)
         return msg
     lines = [f"🛡️ מגן מסך ל-{q.strip()}:"]
+    ver = glass_verified()
+    ask = []
     order = {"זכוכית רגילה (מארז 10)": 0, "זכוכית מלאה": 1, "זכוכית מלאה פרטיות": 2, "טאבלט": 3, "זכוכית UV": 4}
     for r in sorted(hits, key=lambda r: order.get(r["type"], 9)):
         others = [m for m in r["models"] if _gnorm(m) != core]
         t = {"זכוכית רגילה (מארז 10)": "זכוכית רגילה", "טאבלט": "זכוכית לטאבלט"}.get(r["type"], r["type"])
         line = f"\n▪️ {t}: {r['group']}"
         line += ("\n   מתאים גם ל: " + ", ".join(others)) if others else "\n   מגן ייעודי — לא חולק עם דגם אחר"
-        if "🟡" in r["note"]:
-            line += "\n   🟡 התאמה עוד לא אומתה — לבדוק על המכשיר לפני ההדבקה"
+        key = f"{r['type']}|{r['group']}|{core}"
+        if ver.get(key) == "ok" or (not others):
+            pass
+        elif ver.get(key) == "no":
+            line += "\n   ❌ סומן בחנות שלא התאים לדגם הזה — לבדוק מול רן"
+        else:
+            line += "\n   🟡 עוד לא אומת בחנות לדגם הזה — אחרי ההדבקה סמנו למטה אם התאים"
+            ask.append((key, t))
         if "⚠️" in r["note"]:
             line += "\n   ⚠️ " + r["note"].split("⚠️", 1)[1].strip()
         lines.append(line)
-    return "\n".join(lines)
+    if not ask:
+        return "\n".join(lines)
+    kb = []
+    for key, t in ask[:4]:
+        h = glass_qid(key)
+        kb.append([{"text": f"✅ {t} התאים", "callback_data": f"gv:{h}:y"}, {"text": "❌ לא התאים", "callback_data": f"gv:{h}:n"}])
+    return "\n".join(lines), {"inline_keyboard": kb}
+
+
+GLASS_VER_FILE = "/data/glass_verified.json"
+GLASS_QID_FILE = "/data/glass_qid.json"
+
+
+def glass_verified(upd=None):
+    try:
+        d = json.load(open(GLASS_VER_FILE))
+    except Exception:
+        d = {}
+    if upd:
+        d.update(upd)
+        json.dump(d, open(GLASS_VER_FILE, "w"), ensure_ascii=False)
+    return d
+
+
+def glass_qid(key):
+    import hashlib
+    h = hashlib.md5(key.encode()).hexdigest()[:10]
+    try:
+        d = json.load(open(GLASS_QID_FILE))
+    except Exception:
+        d = {}
+    d[h] = key
+    json.dump(d, open(GLASS_QID_FILE, "w"), ensure_ascii=False)
+    return h
+
+
+def glass_verify_cb(data, who="רן"):
+    """gv:<id>:y|n — save a shop-verified fit (or misfit) for one model in one group, once."""
+    _, h, yn = data.split(":")
+    try:
+        key = json.load(open(GLASS_QID_FILE)).get(h)
+    except Exception:
+        key = None
+    if not key:
+        return "לא נמצא", None
+    typ, group, core = key.split("|", 2)
+    if key in glass_verified():
+        return "כבר נשמר", None
+    glass_verified({key: "ok" if yn == "y" else "no"})
+    try:
+        H = {"Authorization": f"Bearer {google_token()}"}
+        vals = sheets_get(H, THRESH_SHEET, f"'{GLASS_GROUP_TAB}'!A2:J400")
+        for i, r in enumerate(vals, 2):
+            if len(r) > 1 and r[0] == typ and r[1] == group:
+                note = r[9] if len(r) > 9 else ""
+                tag = (f"✅ אומת בחנות: {core.upper()} ({now().strftime('%d.%m')}, {who})" if yn == "y"
+                       else f"❌ לא התאים בחנות: {core.upper()} ({now().strftime('%d.%m')}, {who})")
+                sheets_put(H, THRESH_SHEET, f"'{GLASS_GROUP_TAB}'!J{i}", [[(note + " · " if note else "") + tag]])
+                break
+    except Exception as e:
+        log(f"glass verify sheet: {e}")
+    _glass_cache["t"] = 0
+    msg = None
+    if yn == "n":
+        msg = f"⚠️ {who} סימן שמגן „{group}” ({typ}) לא התאים ל-{core.upper()}. כדאי לבדוק ולפצל בגיליון."
+    return ("נשמר ✅" if yn == "y" else "נשמר ❌"), msg
 
 
 def msg_team(days=7):
@@ -4666,6 +4752,14 @@ def bot_loop():
                             team_send(tc, "❌ הבקשה לא אושרה.", kb=None)
                         tg_send("❌ הבקשה נדחתה.")
                 elif str(cq.get("from", {}).get("id")) == str(conf.get("chat_id")) and \
+                        str(cq.get("data", "")).startswith("gv:"):
+                    try:
+                        toast, _a = glass_verify_cb(cq["data"], "רן")
+                    except Exception as e:
+                        log(f"gv: {e}"); toast = "שגיאה"
+                    tg_api("answerCallbackQuery", callback_query_id=cq["id"], text=toast)
+                    tg_send(f"🛡️ {toast} — לא אשאל שוב על הדגם הזה.", keyboard=True)
+                elif str(cq.get("from", {}).get("id")) == str(conf.get("chat_id")) and \
                         str(cq.get("data", "")).startswith("tmrm:"):
                     tc = cq["data"][5:]
                     tst = team_state()
@@ -4766,7 +4860,11 @@ def bot_loop():
             elif (pending == "glass" and text not in ALL_BUTTONS) or GLASS_Q_RE.match(text):
                 pending = None
                 try:
-                    tg_send(glass_lookup(GLASS_Q_RE.match(text).group(1) if GLASS_Q_RE.match(text) else text), keyboard=True)
+                    gl = glass_lookup(GLASS_Q_RE.match(text).group(1) if GLASS_Q_RE.match(text) else text)
+                    if isinstance(gl, tuple):
+                        tg_send(gl[0], inline=gl[1])
+                    else:
+                        tg_send(gl, keyboard=True)
                 except Exception as e:
                     log(f"glass lookup: {e}")
                     tg_send("😕 לא הצלחתי לקרוא את טבלת המגנים כרגע.", keyboard=True)
