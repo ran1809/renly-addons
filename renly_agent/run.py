@@ -2392,15 +2392,20 @@ def _row_html(row):
         return ""
 
 
+ITEM_CHECKS = ["פעיל", "שקיל", "למכירה", "מחיר קבוע", "חסום להנחה", "מנוהל מלאי", "ריבוי ברקודים"]
+
+
 def _check_box(m, label, want=True):
-    lab = m.locator("label.ant-checkbox-wrapper").filter(has_text=re.compile(rf"^\s*{label}\s*$"))
-    if lab.count() == 0:
+    """Item-form checkboxes come in a fixed order (see ITEM_CHECKS)."""
+    boxes = m.locator("input[type=checkbox]")
+    i = ITEM_CHECKS.index(label)
+    if boxes.count() < len(ITEM_CHECKS):
         return None
-    cls = lab.first.get_attribute("class") or ""
-    if ("ant-checkbox-wrapper-checked" in cls) != want:
-        lab.first.click()
+    b = boxes.nth(i)
+    if b.is_checked() != want:
+        b.click(force=True)
         time.sleep(0.4)
-    return "ant-checkbox-wrapper-checked" in (lab.first.get_attribute("class") or "")
+    return b.is_checked()
 
 
 def _row_save(row):
@@ -2452,13 +2457,18 @@ def item_create_one(c, it, dry=False):
     time.sleep(1)
     dbg["sup_row_edit"] = _row_html(sr)
     publish("item_dbg", "sup", {"dbg": dbg})
-    ins = sr.locator("input:not([type=checkbox]):not([disabled])")
-    dbg["sup_inputs"] = ins.count()
-    if ins.count():
-        s0 = ins.first
-        s0.click(); s0.press("Control+a"); s0.type(str(it["supplier"]), delay=30); s0.press("Enter")
-        time.sleep(1.5)
-        _pick_in_lookup(p, "בחר ספק", it["supplier"])
+    sel = sr.locator("td").first.locator(".ant-select-selection").first
+    sel.click()
+    time.sleep(0.8)
+    sin = sr.locator("td").first.locator("input.ant-select-search__field").first
+    if sin.count():
+        sin.type(str(it.get("supplier_name") or it["supplier"]), delay=40)
+        time.sleep(1.2)
+    opt = p.locator(".ant-select-dropdown:visible li").filter(has_text=re.compile(rf"(^|\D){re.escape(str(it['supplier']))}(\D|$)"))
+    dbg["sup_options"] = p.locator(".ant-select-dropdown:visible li").all_inner_texts()[:15]
+    if opt.count():
+        opt.first.click()
+        time.sleep(0.8)
     ci = sr.locator("input.ant-input-number-input").first
     if ci.count():
         ci.click(); ci.press("Control+a"); ci.type(str(it["cost"]), delay=30)
@@ -2515,8 +2525,18 @@ def serials_check(c, job):
                     "ok": bool(imeis or serial), "notes": notes[:600]})
     day = (now().date() - dt.timedelta(days=days_back)).isoformat()
     bad = [o for o in out if not o["ok"]]
+    # repairs rung up without a description (name is just "תיקון")
+    rep_bad = []
+    for r in rows:
+        nm = str(r.get("name") or "")
+        if str(r.get("code")) == "999" or nm.startswith("מעבדה") or nm.strip() == "תיקון":
+            rest = re.sub(r"מעבדה|תיקון|[\s\-–—:.,]", "", nm)
+            if not rest:
+                rep_bad.append({"doc": r.get("doc"), "hour": r.get("hour"), "name": nm, "amount": r.get("amount"),
+                                "employee": r.get("employee")})
     publish(job.get("sensor", "serials"), f"{len(bad)} missing", {"devices": out, "report_date": day,
-            "not_found": missing})
+            "not_found": missing, "repairs_no_detail": rep_bad})
+    log(f"repairs without detail: {len(rep_bad)}")
     log(f"serials: {len(out)} devices, {len(bad)} without serial")
 
 
