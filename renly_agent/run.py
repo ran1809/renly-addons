@@ -2215,9 +2215,8 @@ class Woo:
         except Exception:
             pass
 
-    @staticmethod
-    def _logged(html):
-        return bool(re.search(r"customer-logout|woocommerce-MyAccount-navigation|action=logout|wp-logout", html))
+    def _logged(self, html=""):
+        return any(c.name.startswith("wordpress_logged_in") for c in self.s.cookies)
 
     def _nonce_from(self, html):
         m = (re.search(r'createNonceMiddleware\(\s*"([0-9a-f]{6,})"', html) or
