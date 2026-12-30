@@ -1648,7 +1648,7 @@ def stdin_loop():
 # ---------------------------------------------------------------- Allphone screen-protector catalog
 GLASS_TAB = "מגני מסך אולפון"
 GLASS_KNOWN = "/data/allphone_glass_known.json"
-GLASS_SKIP_RE = re.compile(r"מכונ|ג[׳'’]ל|ניקוי|באנדל")
+GLASS_SKIP_RE = re.compile(r"מכונ|ג[׳'’]ל|ניקוי|באנדל|super\s*strong|סופר\s*סטרונג", re.I)
 
 
 def glass_type(name):
