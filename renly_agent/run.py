@@ -606,6 +606,8 @@ def do_job(job):
                 serials_check(c, job)
             elif name == "tm_draft":
                 tm_draft(c, job)
+            elif name == "draft_delete":
+                draft_delete(c, job)
             elif name == "invoice":
                 texts, missing = open_invoice_pdfs(c, job.get("docs", []))
                 publish(job.get("sensor", "invoice"), f"{len(texts)} found",
@@ -2152,6 +2154,34 @@ def tm_draft(c, job):
         tg_send((f"📦 טיוטת ת.מ. רכש {num} מוכנה בקופה — מחכה לאישור שלך\n" if ok else
                  f"⚠️ טיוטת ת.מ. רכש לא אומתה במלואה ({recs} שורות מתוך {len(added)})\n") + lines)
     return res
+
+
+def draft_delete(c, job):
+    """Delete specific document DRAFTS (by number) from 'טיוטות מסמכים'. Never touches real documents."""
+    p = c.page
+    c.home()
+    c.menu("מסמכים")
+    _wait_veil(p)
+    out = {}
+    for num in [str(n) for n in job.get("drafts", [])]:
+        if num not in re.findall(r"(?:ת\.מ\. רכש|\S+) (\d{8,})", c.page_text()):
+            out[num] = "not found"
+            continue
+        item = p.locator("div", has_text=f" {num}").filter(has=p.locator(".anticon-delete")).last
+        item.locator(".anticon-delete").last.click()
+        time.sleep(1.2)
+        pop = p.locator(".ant-popover:visible, .ant-modal-wrap:visible .ant-modal-confirm, .ant-modal-wrap:visible .ant-modal")
+        ptxt = pop.last.inner_text() if pop.count() else ""
+        if pop.count():
+            btn = pop.last.get_by_role("button").filter(has_text=re.compile("כן|אישור|OK|מחק|Yes"))
+            if btn.count():
+                btn.first.click()
+                time.sleep(2)
+        _wait_veil(p)
+        gone = num not in c.page_text()
+        out[num] = {"deleted": gone, "popup": ptxt[:200]}
+    log(f"draft_delete: {json.dumps(out, ensure_ascii=False)}")
+    publish("draft_delete", "done", {"result": out})
 
 
 def serials_check(c, job):
