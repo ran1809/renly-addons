@@ -524,7 +524,14 @@ def do_job(job):
         status("idle", name)
         return
     if name == "menus":   # push the current keyboards so new buttons show up
-        tc = team_state().get("chat_id")
+        tst = team_state()
+        tc = tst.get("chat_id")
+        if job.get("team", True):
+            for mc in (tst.get("members") or {}):
+                try:
+                    team_send(mc, job.get("team_text") or "🆕 התפריט עודכן.")
+                except Exception as e:
+                    log(f"menus: member send failed: {type(e).__name__}")
         if tc and job.get("team", True):
             team_send(tc, job.get("team_text") or "🆕 התפריט עודכן — יש כפתור חדש: „🧾 שחזור חשבונית”.\n"
                       "אפשר לחפש לפי מספר חשבונית, 4 ספרות אחרונות של אשראי, סכום, תאריך, שם לקוח או הערה / IMEI.")
