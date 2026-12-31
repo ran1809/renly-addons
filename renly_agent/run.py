@@ -2547,6 +2547,9 @@ def item_update(c, job):
     dbg = {}
     try:
         m = _open_item(c, code)
+        if job.get("tag"):
+            dbg["tag_before"] = m.locator("textarea").first.input_value()
+            dbg["tag"] = _item_tag(p, m, job["tag"])
         if job.get("price") is not None:
             dbg.update(_edit_price_row(m, job["price"]))
         if job.get("cost") is not None or job.get("supplier") or job.get("supplier_name"):
