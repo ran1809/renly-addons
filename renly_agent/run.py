@@ -598,6 +598,10 @@ def do_job(job):
         woo_job(job)
         status("idle", name)
         return
+    if name in ("price_sync", "review_drop_devices"):   # no browser needed
+        (price_sync if name == "price_sync" else review_drop_devices)(job)
+        status("idle", name)
+        return
     if name == "menu":
         tg_menu()
         status("idle", name)
@@ -640,12 +644,8 @@ def do_job(job):
                 item_create(c, job)
             elif name == "item_barcodes":
                 item_barcodes(c, job)
-            elif name == "review_drop_devices":
-                review_drop_devices(job)
             elif name == "item_update":
                 item_update(c, job)
-            elif name == "price_sync":
-                price_sync(job)
             elif name == "neg_stock":
                 neg_stock(c, job)
             elif name == "invoice":
