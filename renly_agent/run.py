@@ -3921,8 +3921,8 @@ def drive_push(e, force=False):
                         last, last_txt = int(m.group(1)), m.group(0)
                         break
                 rid = int(e.get("id") or 0)
-                if rid <= last and not force:
-                    return
+                # (no "rid <= last_id" shortcut: a report that waited for a barcode/photo lookup
+                #  can arrive after a later one — check the table itself instead)
                 head = "הערות כלליות"
                 for k, h in TEAM_HEADS:
                     if k in (e.get("kind") or ""):
@@ -3938,6 +3938,12 @@ def drive_push(e, force=False):
                     log(f"drive push: no table for {head}")
                     return
                 rows = table["table"]["tableRows"]
+                ids_in = set()
+                for tr in rows:
+                    cell = (tr.get("tableCells") or [{}])[0]
+                    ids_in.add("".join(_ptext(x) for x in cell.get("content", [])).strip())
+                if str(rid) in ids_in and not force:
+                    return
                 s_end = rows[-1]["endIndex"]
                 what = (e.get("text") or "").strip()
                 if e.get("product"):
