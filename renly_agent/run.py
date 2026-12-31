@@ -646,6 +646,8 @@ def do_job(job):
                 item_update(c, job)
             elif name == "price_sync":
                 price_sync(job)
+            elif name == "neg_stock":
+                neg_stock(c, job)
             elif name == "invoice":
                 texts, missing = open_invoice_pdfs(c, job.get("docs", []))
                 publish(job.get("sensor", "invoice"), f"{len(texts)} found",
@@ -1914,6 +1916,10 @@ def schedule_loop():
                 if n.strftime("%H:%M") == "09:30" and tagp not in done:
                     done.add(tagp)
                     threading.Thread(target=lambda: _safe(pending_new_reminder), daemon=True).start()
+                tagns = f"{n.date()}-negstock"
+                if n.strftime("%H:%M") == "07:40" and tagns not in done:
+                    done.add(tagns)
+                    jobs.put({"job": "neg_stock", "weekly": True})
                 tagps = f"{n.date()}-pricesync"
                 if n.strftime("%H:%M") == "07:50" and tagps not in done:
                     done.add(tagps)
@@ -2582,7 +2588,8 @@ PRICE_MAP_FILE = "/data/price_map.json"
 PRICE_LAST_FILE = "/data/price_last.json"
 PRICE_MAP_SEED = {"iphone18pro256gb": "195951416465", "iphone18pro512gb": "195951416502",
                   "iphone18pro1t": "195951416540", "iphone18promax256gb": "195951410821",
-                  "iphone18promax512gb": "195951410869", "iphone18promax1t": "195951410906"}
+                  "iphone18promax512gb": "195951410869", "iphone18promax1t": "195951410906",
+                  "iphoneduo256": "195951406206", "iphoneduo512": "195951406565", "iphoneduo1t": "195951406923"}
 
 
 def _pnorm(name):
@@ -2610,8 +2617,9 @@ def price_sync(job):
     try:
         pmap = json.load(open(PRICE_MAP_FILE))
     except Exception:
-        pmap = dict(PRICE_MAP_SEED)
-        json.dump(pmap, open(PRICE_MAP_FILE, "w"))
+        pmap = {}
+    pmap = {**PRICE_MAP_SEED, **pmap}
+    json.dump(pmap, open(PRICE_MAP_FILE, "w"))
     try:
         last = json.load(open(PRICE_LAST_FILE))
     except Exception:
@@ -2650,6 +2658,51 @@ def price_sync(job):
         json.dump(last, open(PRICE_LAST_FILE, "w"))
     publish("price_sync", len(queued), {"rows": rows, "queued": queued, "unmapped": unmapped})
     log(f"price sync: {len(rows)} rows, {len(queued)} to update, unmapped {unmapped}")
+
+
+NEG_DOC_ID = "1UnNS_3drhU7F1LcETznCdZY-fIcKy7cyr7sL6PFsfDg"   # Drive doc "רנלי — מלאים במינוס"
+NEG_SERVICE = {"כללי", "999", "26", "9", "60", "1"}            # generic / service codes: negative is normal
+
+
+def neg_stock(c, job):
+    """Daily: negative-stock items from the register -> rewrite the Drive doc; on Sundays also Telegram."""
+    steps = [{"home": 1}, {"menu": "מלאי"}, {"tab": "יתרת מלאי פריטים"}, {"wait": 2},
+             {"click": "מלאי שלילי בלבד"}, {"wait": 1}, {"click": "הצג דו\"ח"}, {"pdf": "stock"}]
+    res = run_steps(c, steps)
+    rows = next((x.get("rows", []) for x in res if x.get("pdf") == "stock"), [])
+    rows = [r for r in rows if (r.get("qty") or 0) < 0]
+    prod = [r for r in rows if str(r.get("code")) not in NEG_SERVICE and str(r.get("barcode")) not in ("תיקון",)]
+    serv = [r for r in rows if r not in prod]
+    esc = lambda t: (str(t).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+
+    def name_sup(r):
+        t = str(r.get("text") or "")
+        m = re.match(r"^(.*?\D)\s(\d{1,5})\s(.*)$", t)        # "<supplier> <code> <name>"
+        return (m.group(3), m.group(1).strip()) if m else (t, "")
+    trs = "".join(f"<tr><td>{i}</td><td>{esc(name_sup(r)[0])}</td><td>{esc(r.get('barcode'))}</td>"
+                  f"<td>{esc(name_sup(r)[1])}</td><td>{r['qty']:g}</td><td></td></tr>" for i, r in enumerate(prod, 1))
+    trs2 = "".join(f"<tr><td>{esc(r.get('code'))}</td><td>{esc(name_sup(r)[0] or r.get('text'))}</td><td>{r['qty']:g}</td></tr>"
+                   for r in serv)
+    html = (f'<html dir="rtl"><body dir="rtl" style="font-family:Arial"><h1 dir="rtl">רנלי — פריטים עם מלאי במינוס</h1>'
+            f'<p dir="rtl">מתעדכן אוטומטית כל בוקר מהקופה. עודכן: {now():%d.%m.%Y %H:%M}</p>'
+            f'<h2 dir="rtl">מוצרים לתיקון מלאי ({len(prod)})</h2>'
+            + (f'<table border="1" dir="rtl"><tr><th>#</th><th>שם פריט</th><th>ברקוד</th><th>ספק</th><th>יתרה</th><th>טופל ✔</th></tr>{trs}</table>'
+               if prod else '<p dir="rtl">✅ אין מוצרים במינוס</p>')
+            + f'<h2 dir="rtl">קודים כלליים ושירותים (מינוס רגיל — לא דורש טיפול)</h2>'
+            f'<table border="1" dir="rtl"><tr><th>קוד</th><th>שם</th><th>יתרה</th></tr>{trs2}</table></body></html>')
+    H = {"Authorization": f"Bearer {google_token()}"}
+    r = requests.patch(f"https://www.googleapis.com/upload/drive/v3/files/{NEG_DOC_ID}?uploadType=media",
+                       headers={**H, "Content-Type": "text/html; charset=utf-8"}, data=html.encode("utf-8"), timeout=60)
+    log(f"neg stock: {len(prod)} products, {len(serv)} service codes; doc {r.status_code} {r.text[:120] if not r.ok else ''}")
+    publish("neg_stock", len(prod), {"products": prod, "service": serv})
+    if job.get("telegram") or (job.get("weekly") and now().weekday() == 6):
+        if prod:
+            lines = [f"📉 מלאי במינוס — {len(prod)} מוצרים לתיקון:"] + \
+                    [f"• {name_sup(r)[0][:45]}: {r['qty']:g} (ברקוד {r.get('barcode')})" for r in prod[:30]]
+        else:
+            lines = ["📉 מלאי במינוס: ✅ אין מוצרים במינוס השבוע."]
+        lines.append(f"\n📄 https://docs.google.com/document/d/{NEG_DOC_ID}/edit")
+        tg_send("\n".join(lines))
 
 
 def _item_tag(p, m, tag):
