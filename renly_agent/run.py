@@ -4165,9 +4165,9 @@ GLASS_GROUP_TAB = "מגני מסך לפי קבוצה"
 B_PAY = "💳 מחשבון תשלומים"
 CARD_FEE_PCT = 0.71  # Isracard clearing fee before VAT (agreement 09/08/2023)
 PAY_VAT = 1.18       # fees are shown and charged including VAT (Ran, 30.12.2026)
-# discount rate (שיעור ניכיון) by number of payments — from the acquirer's table (07/08/2023)
-PAY_DISCOUNT = [0, 0, 0.292, 0.584, 0.877, 1.17, 1.464, 1.759, 2.054, 2.349, 2.645, 2.942, 3.239,
-                3.921, 4.252, 4.584, 4.917, 5.25, 5.584, 5.919, 6.254, 6.59, 6.927, 7.264, 7.602]
+# discount rate (שיעור ניכיון) by number of payments — Tzameret offer 31/12/2026 (prime 4.75%), before VAT
+PAY_DISCOUNT = [0, 0, 0.241, 0.482, 0.724, 0.966, 1.208, 1.451, 1.694, 1.938, 2.181, 2.426, 2.670,
+                3.298, 3.576, 3.854, 4.133, 4.412, 4.692, 4.973, 5.254, 5.535, 5.817, 6.100, 6.382]
 PAY_Q_RE = re.compile(r"(תשלומ|^\s*עסקה\s+[\d.,]+)")
 PAY_HELP = ("💳 כתוב סכום ומספר תשלומים — למשל: 3500 12 תשלומים, או עסקה 3.5 ב-12.\n"
             "אפשר גם רק סכום (למשל 3500) ואראה את כל האפשרויות מ-1 עד 12 תשלומים.")
