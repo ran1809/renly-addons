@@ -3397,6 +3397,8 @@ def repairs_list(c):
     for r in rows:
         if len(r) < 8 or not r[0]:
             continue
+        if "ממתין להפקת חשבונית" in r[7]:   # Ran: counts as a closed repair
+            continue
         out[r[0]] = {"customer": r[3], "opened": r[4], "due": r[5], "status_time": r[6], "status": r[7]}
     return out
 
