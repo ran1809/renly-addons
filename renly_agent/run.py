@@ -2137,9 +2137,17 @@ def tm_draft(c, job):
     if job.get("supplier_doc"):
         d.locator("xpath=.//*[contains(normalize-space(text()),'מספר תעודת ספק')]/following::input[1]").first.fill(str(job["supplier_doc"]))
         time.sleep(0.5)
-    d.get_by_role("tab", name="פריטים").click()
-    time.sleep(2)
-    _wait_veil(p)
+    tab = d.locator("[role=tab]").filter(has_text=re.compile(r"^\s*פריטים\s*$")).first
+    for _ in range(4):
+        try:
+            tab.click(timeout=5000)
+        except Exception:
+            tab.click(force=True)
+        time.sleep(2)
+        _wait_veil(p)
+        if tab.get_attribute("aria-selected") == "true":
+            break
+        time.sleep(1.5)
     try:
         d.locator("tr:has(td input)").first.wait_for(timeout=20000)
     except Exception:
