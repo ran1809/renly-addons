@@ -648,6 +648,8 @@ def do_job(job):
                 item_update(c, job)
             elif name == "neg_stock":
                 neg_stock(c, job)
+            elif name == "tag_items":
+                tag_items(c, job)
             elif name == "invoice":
                 texts, missing = open_invoice_pdfs(c, job.get("docs", []))
                 publish(job.get("sensor", "invoice"), f"{len(texts)} found",
@@ -2135,6 +2137,7 @@ def tm_draft(c, job):
     if not re.search(rf"(^|\n)\s*{re.escape(sup)} - ", head):
         raise RuntimeError(f"supplier {sup} was not set")
     if job.get("supplier_doc"):
+        job["supplier_doc"] = re.sub(r"\D", "", str(job["supplier_doc"])) or str(job["supplier_doc"])  # field takes digits only
         p.evaluate("""() => {
           const root = [...document.querySelectorAll('.ant-modal-wrap .ant-modal')].filter(e => e.offsetParent !== null).pop();
           const prev = e => { let q = e.closest('td,div'); let t=''; for (let i=0;i<4&&q&&!t;i++){ const s=q.previousElementSibling; t=s?s.innerText.trim():''; q=q.parentElement;} return t; };
@@ -2726,6 +2729,40 @@ def neg_stock(c, job):
             lines = ["📉 מלאי במינוס: ✅ אין מוצרים במינוס השבוע."]
         lines.append(f"\n📄 https://docs.google.com/document/d/{NEG_DOC_ID}/edit")
         tg_send("\n".join(lines))
+
+
+def tag_items(c, job):
+    """Price-list report filtered by ONE item tag -> raw text (read-only). job: {code, name}"""
+    p = c.page
+    c.home()
+    c.menu("דוחות פריטים")
+    time.sleep(3)
+    p.locator("xpath=//*[normalize-space(text())='תגיות פריט']/following::*[self::textarea or self::input "
+              "or contains(@class,'ant-select-selection')][1]").first.click()
+    time.sleep(2.5)
+    tm = p.locator(".ant-modal-wrap:visible .ant-modal", has_text="בחירת תגיות").last
+    si = tm.locator("input[type=text]").first
+    si.fill(str(job["name"]))
+    si.press("Enter")
+    time.sleep(2)
+    row = tm.locator(".ant-table-tbody tr").filter(has_text=str(job["code"])).first
+    if not row.count():
+        raise RuntimeError(f"tag {job['code']} not in picker")
+    cb = row.locator("input[type=checkbox]").first
+    if not cb.is_checked():
+        cb.click(force=True)
+        time.sleep(0.6)
+    tm.get_by_role("button", name="סגור").first.click()
+    time.sleep(1.5)
+    act = p.locator("label", has_text="הצג רק פריטים פעילים").locator("input[type=checkbox]").first
+    if act.count() and not act.is_checked():
+        act.click(force=True)
+    p.get_by_role("button", name="הצג דו\"ח").first.click()
+    txt = c.pdf_text(wait=60)
+    os.makedirs("/data/tags", exist_ok=True)
+    open(f"/data/tags/{job['code']}.txt", "w").write(txt)
+    publish("tag_items", str(job["code"]), {"name": job["name"], "chars": len(txt), "text": txt[:60000]})
+    log(f"tag_items {job['code']} {job['name']}: {len(txt)} chars")
 
 
 def _item_tag(p, m, tag):
