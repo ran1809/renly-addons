@@ -3917,7 +3917,7 @@ def google_token():
         c = service_account.Credentials.from_service_account_info(
             json.loads(raw), scopes=["https://www.googleapis.com/auth/documents",
                                       "https://www.googleapis.com/auth/spreadsheets",
-                                      "https://www.googleapis.com/auth/drive.readonly"])
+                                      "https://www.googleapis.com/auth/drive"])
         _gcred.update(c=c, raw=raw)
     if not c.valid:
         c.refresh(Request())
