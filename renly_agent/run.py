@@ -648,6 +648,11 @@ def do_job(job):
                 item_update(c, job)
             elif name == "neg_stock":
                 neg_stock(c, job)
+            elif name == "tag_moves":
+                for mv in job.get("moves", []):
+                    jobs.put({"job": "item_update", "code": mv["code"], "sensor": "tag_move",
+                              "tag": {"code": mv["to"][0], "name": mv["to"][1],
+                                      "drop": [{"code": a, "name": b} for a, b in mv.get("drop", [])]}})
             elif name == "tag_dump":
                 tag_dump(job)
             elif name == "tag_items":
@@ -2813,6 +2818,7 @@ def _item_tag(p, m, tag):
         return cb.is_checked()
     ok = _set(tag["name"], tag["code"], True)
     gen = _set("כללי", "2000000000", False) if tag.get("drop_general", True) else None
+    dropped = {d["code"]: _set(d["name"], d["code"], False) for d in tag.get("drop", [])}
     tm.get_by_role("button", name="סגור").first.click()
     time.sleep(1.5)
     dflt = None
@@ -2827,7 +2833,8 @@ def _item_tag(p, m, tag):
         dflt = ds.inner_text()
     except Exception as e:
         dflt = "ERR " + str(e)[:120]
-    return {"ok": ok, "general_on": gen, "default": dflt, "field": m.locator("textarea").first.input_value()}
+    return {"ok": ok, "general_on": gen, "dropped": dropped, "default": dflt,
+            "field": m.locator("textarea").first.input_value()}
 
 
 def _open_item(c, code):
