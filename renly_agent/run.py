@@ -649,7 +649,11 @@ def do_job(job):
             elif name == "neg_stock":
                 neg_stock(c, job)
             elif name == "tag_items":
-                tag_items(c, job)
+                if job.get("tags"):
+                    for t in job["tags"]:
+                        jobs.put({"job": "tag_items", "code": t["code"], "name": t["name"]})
+                else:
+                    tag_items(c, job)
             elif name == "invoice":
                 texts, missing = open_invoice_pdfs(c, job.get("docs", []))
                 publish(job.get("sensor", "invoice"), f"{len(texts)} found",
