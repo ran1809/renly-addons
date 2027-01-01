@@ -2135,8 +2135,13 @@ def tm_draft(c, job):
     if not re.search(rf"(^|\n)\s*{re.escape(sup)} - ", head):
         raise RuntimeError(f"supplier {sup} was not set")
     if job.get("supplier_doc"):
-        sd = d.locator("xpath=.//*[contains(normalize-space(text()),'מספר תעודת ספק')]"
-                       "/following::input[not(@type='checkbox')][1]").first
+        p.evaluate("""() => {
+          const root = [...document.querySelectorAll('.ant-modal-wrap .ant-modal')].filter(e => e.offsetParent !== null).pop();
+          const prev = e => { let q = e.closest('td,div'); let t=''; for (let i=0;i<4&&q&&!t;i++){ const s=q.previousElementSibling; t=s?s.innerText.trim():''; q=q.parentElement;} return t; };
+          for (const e of root.querySelectorAll('input')) {
+            if (e.offsetParent !== null && e.type !== 'checkbox' && prev(e).includes('מספר תעודת ספק')) { e.setAttribute('data-rsd','1'); break; } }
+        }""")
+        sd = d.locator("[data-rsd='1']").first
         for _ in range(3):
             sd.click()
             sd.press("Control+a")
