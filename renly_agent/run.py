@@ -2135,8 +2135,18 @@ def tm_draft(c, job):
     if not re.search(rf"(^|\n)\s*{re.escape(sup)} - ", head):
         raise RuntimeError(f"supplier {sup} was not set")
     if job.get("supplier_doc"):
-        d.locator("xpath=.//*[contains(normalize-space(text()),'מספר תעודת ספק')]/following::input[1]").first.fill(str(job["supplier_doc"]))
-        time.sleep(0.5)
+        sd = d.locator("xpath=.//*[contains(normalize-space(text()),'מספר תעודת ספק')]"
+                       "/following::input[not(@type='checkbox')][1]").first
+        for _ in range(3):
+            sd.click()
+            sd.press("Control+a")
+            sd.type(str(job["supplier_doc"]), delay=30)
+            sd.press("Tab")
+            time.sleep(0.8)
+            if sd.input_value().strip() == str(job["supplier_doc"]):
+                break
+        if sd.input_value().strip() != str(job["supplier_doc"]):
+            raise RuntimeError("supplier doc number did not stick")
     tab = d.locator("[role=tab]").filter(has_text=re.compile(r"^\s*פריטים\s*$")).first
     for _ in range(4):
         try:
