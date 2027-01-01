@@ -648,6 +648,8 @@ def do_job(job):
                 item_update(c, job)
             elif name == "neg_stock":
                 neg_stock(c, job)
+            elif name == "tag_dump":
+                tag_dump(job)
             elif name == "tag_items":
                 if job.get("tags"):
                     for t in job["tags"]:
@@ -2733,6 +2735,27 @@ def neg_stock(c, job):
             lines = ["📉 מלאי במינוס: ✅ אין מוצרים במינוס השבוע."]
         lines.append(f"\n📄 https://docs.google.com/document/d/{NEG_DOC_ID}/edit")
         tg_send("\n".join(lines))
+
+
+def tag_rows(txt):
+    out = []
+    for ln in txt.splitlines():
+        ln = re.sub(r"[\u200e\u200f\u202a-\u202e]", "", ln).strip()
+        parts = [x for x in re.split(r"\s{2,}", ln) if x]
+        if len(parts) < 4 or not re.fullmatch(r"-?[\d,]+\.\d\d", parts[0]):
+            continue
+        out.append({"code": parts[-1], "barcode": parts[-2], "name": parts[-3]})
+    return out
+
+
+def tag_dump(job):
+    """Compact item lists of every saved tag report (from /data/tags)."""
+    res = {}
+    for f in sorted(os.listdir("/data/tags")) if os.path.isdir("/data/tags") else []:
+        if f.endswith(".txt"):
+            res[f[:-4]] = [f"{r['code']}|{r['name']}" for r in tag_rows(open(f"/data/tags/{f}").read())]
+    publish("tag_dump", str(sum(len(v) for v in res.values())), {"tags": res})
+    log(f"tag_dump: {len(res)} tags")
 
 
 def tag_items(c, job):
